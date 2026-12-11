@@ -182,13 +182,13 @@ class MainActivity : AppCompatActivity() {
     private fun onDoneMsg(id: String) {
         if (!mine(id)) return
         activeMsg!!.apply { loading = false; if (text.isBlank() && image == null) text = "⚠️ Empty response. Try again." }
-        finish()
+        finishReq()
     }
 
     private fun onErr(id: String, msg: String) {
         if (!mine(id)) return
         activeMsg!!.apply { loading = false; text = (if (text.isBlank()) "" else text + "\n\n") + "⚠️ " + msg.take(300) }
-        finish()
+        finishReq()
     }
 
     private fun onImageMsg(id: String, u: String) {
@@ -205,12 +205,12 @@ class MainActivity : AppCompatActivity() {
                     val f = File(filesDir, "img_${System.nanoTime()}.png"); f.writeBytes(bytes)
                     m.loading = false; m.image = f.path
                 }
-                finish()
+                finishReq()
             }
         }
     }
 
-    private fun finish() { busy = false; activeMsg = null; save(); refresh() }
+    private fun finishReq() { busy = false; activeMsg = null; save(); refresh() }
 
     // ---------- chat logic ----------
     private fun send(text: String) {
@@ -243,7 +243,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun stop() {
         activeMsg?.apply { loading = false; if (text.isBlank() && image == null) text = "Stopped." }
-        activeReq = -1; finish()
+        activeReq = -1; finishReq()
     }
 
     private fun retry() {
