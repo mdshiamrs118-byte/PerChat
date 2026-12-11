@@ -59,6 +59,20 @@ class MainActivity : AppCompatActivity() {
     private var reqCounter = 0
     private var activeReq = -1
     private var activeMsg: Msg? = null
+    private val logs = ArrayDeque<String>()
+    private val watch = Runnable {
+        if (busy) onErr(activeReq.toString(), "No response from the bridge (timed out). Open the menu, tap Show bridge page and look for a verification box, or check Bridge log.")
+    }
+    private fun arm(ms: Long) { ui.removeCallbacks(watch); ui.postDelayed(watch, ms) }
+    private fun addLog(s: String) { logs.addLast(s.take(500)); while (logs.size > 80) logs.removeFirst() }
+    private fun showLog() {
+        val tv = TextView(this).apply {
+            text = if (logs.isEmpty()) "(empty)" else logs.joinToString("\n\n")
+            setTextIsSelectable(true); textSize = 12f; setPadding(dp(20), dp(12), dp(20), dp(12))
+        }
+        AlertDialog.Builder(this).setTitle("Bridge log").setView(ScrollView(this).apply { addView(tv) })
+            .setPositiveButton("Copy") { _, _ -> copy(tv.text.toString()) }.setNegativeButton("Close", null).show()
+    }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
@@ -114,6 +128,7 @@ class MainActivity : AppCompatActivity() {
         findViewById<View>(R.id.bridgeShow).setOnClickListener { showPanel(true) }
         findViewById<View>(R.id.panelClose).setOnClickListener { showPanel(false) }
         findViewById<View>(R.id.bridgeUrl).setOnClickListener { askBridgeUrl() }
+        findViewById<View>(R.id.bridgeLog).setOnClickListener { showLog() }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (panel.layoutParams.width > 1) showPanel(false)
@@ -127,6 +142,9 @@ class MainActivity : AppCompatActivity() {
         web.settings.domStorageEnabled = true
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
         web.addJavascriptInterface(Bridge(), "Android")
+        web.webChromeClient = object : WebChromeClient() {
+            override fun onConsoleMessage(m: ConsoleMessage): Boolean { addLog("[${m.messageLevel()}] ${m.message()}"); return true }
+        }
         web.webViewClient = object : WebViewClient() {
             override fun onPageFinished(v: WebView, url: String) {
                 if (Uri.parse(url).host == "perchance.org") findFrame(10) else poll()
@@ -164,6 +182,7 @@ class MainActivity : AppCompatActivity() {
     private fun exec(js: String) { if (ready) web.evaluateJavascript(js, null) else pending.add(js) }
 
     inner class Bridge {
+        @JavascriptInterface fun onLog(m: String) { ui.post { addLog(m) } }
         @JavascriptInterface fun onReady() { ui.post { setReady() } }
         @JavascriptInterface fun onText(id: String, c: String) { ui.post { onChunk(id, c) } }
         @JavascriptInterface fun onDone(id: String) { ui.post { onDoneMsg(id) } }
@@ -176,7 +195,7 @@ class MainActivity : AppCompatActivity() {
     private fun onChunk(id: String, s: String) {
         if (!mine(id)) return
         activeMsg!!.apply { text += s; loading = false }
-        touch()
+        arm(45000); touch()
     }
 
     private fun onDoneMsg(id: String) {
@@ -210,7 +229,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun finishReq() { busy = false; activeMsg = null; save(); refresh() }
+    private fun finishReq() { ui.removeCallbacks(watch); busy = false; activeMsg = null; save(); refresh() }
 
     // ---------- chat logic ----------
     private fun send(text: String) {
@@ -231,6 +250,7 @@ class MainActivity : AppCompatActivity() {
         busy = true; activeMsg = ai; activeReq = ++reqCounter
         val id = activeReq.toString()
         exec(if (ai.wantsImage) "makeImage('$id',${JSONObject.quote(t)},'')" else "askText('$id',${JSONObject.quote(history())})")
+        arm(if (ai.wantsImage) 120000 else 45000)
     }
 
     private fun history(): String {
