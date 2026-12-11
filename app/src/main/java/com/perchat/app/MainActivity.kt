@@ -10,6 +10,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.text.InputType
 import android.text.TextUtils
 import android.util.Base64
@@ -17,6 +18,7 @@ import android.view.*
 import android.webkit.*
 import android.widget.*
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.widget.doOnTextChanged
@@ -34,6 +36,8 @@ private fun newId() = System.nanoTime().toString()
 
 class Msg(val user: Boolean, var text: String, var image: String? = null, val wantsImage: Boolean = false, var loading: Boolean = false) {
     var imgPrompt: String? = null
+    var fileName: String? = null
+    var fileText: String? = null
     var genning = false
 }
 class Chat(val id: String, var title: String, val msgs: MutableList<Msg> = mutableListOf())
@@ -87,6 +91,38 @@ class MainActivity : AppCompatActivity() {
     private var reqCounter = 0
     private var activeReq = -1
     private var activeMsg: Msg? = null
+    private var attachName: String? = null
+    private var attachText: String? = null
+    private lateinit var attachChip: TextView
+    private val pick = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) loadAttach(uri) }
+
+    private fun loadAttach(uri: Uri) {
+        thread {
+            var name = "file"
+            try { contentResolver.query(uri, null, null, null, null)?.use { c -> if (c.moveToFirst()) { val i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME); if (i >= 0) name = c.getString(i) } } } catch (_: Exception) {}
+            val bytes = try { contentResolver.openInputStream(uri)?.use { it.readBytes() } } catch (_: Exception) { null }
+            runOnUiThread {
+                when {
+                    bytes == null -> toast("Couldn't read that file")
+                    bytes.size > 3_000_000 -> toast("File is too big (3 MB max)")
+                    bytes.take(2000).any { it.toInt() == 0 } -> toast("Only text files are supported (txt, md, json, csv, code…)")
+                    else -> {
+                        var t = String(bytes, Charsets.UTF_8)
+                        if (t.length > 20000) t = t.take(20000) + "\n…[file truncated]"
+                        attachName = name; attachText = t; showChip()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun showChip() {
+        attachChip.visibility = if (attachName == null) View.GONE else View.VISIBLE
+        attachChip.text = "📄 $attachName  ✕"
+        updateSend()
+    }
+
+    private fun toast(m: String) = Toast.makeText(this, m, Toast.LENGTH_SHORT).show()
     private val logs = ArrayDeque<String>()
     private val watch = Runnable {
         if (busy) onErr(key(), "No response from the bridge (timed out). Open the menu, tap Show bridge page and look for a verification box, or check Bridge log.")
@@ -112,6 +148,9 @@ class MainActivity : AppCompatActivity() {
         drawer = findViewById(R.id.drawer); list = findViewById(R.id.list); input = findViewById(R.id.input)
         send = findViewById(R.id.send); imgToggle = findViewById(R.id.imgToggle); empty = findViewById(R.id.empty)
         panel = findViewById(R.id.panel); web = findViewById(R.id.web)
+        attachChip = findViewById(R.id.attachChip)
+        findViewById<View>(R.id.attach).setOnClickListener { pick.launch(arrayOf("*/*")) }
+        attachChip.setOnClickListener { attachName = null; attachText = null; showChip() }
         loadChats()
 
         list.layoutManager = LinearLayoutManager(this)
@@ -266,15 +305,18 @@ class MainActivity : AppCompatActivity() {
     // ---------- chat logic ----------
     private fun send(text: String) {
         val t = text.trim()
-        if (t.isEmpty() || busy) return
-        cur.msgs.add(Msg(true, t))
-        if (cur.title == NEW) cur.title = t.take(32)
+        if ((t.isEmpty() && attachText == null) || busy) return
+        val um = Msg(true, t.ifEmpty { "Please read the attached file." })
+        um.fileName = attachName; um.fileText = attachText
+        attachName = null; attachText = null; showChip()
+        cur.msgs.add(um)
+        if (cur.title == NEW) cur.title = (t.ifEmpty { um.fileName ?: NEW }).take(32)
         if (!chats.contains(cur)) chats.add(0, cur)
         val ai = Msg(false, "", wantsImage = imageMode, loading = true)
         cur.msgs.add(ai)
         input.setText("")
         follow = true
-        go(ai, t)
+        go(ai, um.text)
         refresh()
     }
 
@@ -291,7 +333,8 @@ class MainActivity : AppCompatActivity() {
         a.put(JSONObject().put("role", "user").put("content", rules))
         a.put(JSONObject().put("role", "assistant").put("content", "Understood."))
         cur.msgs.filter { (it.text.isNotBlank() || it.imgPrompt != null) && !it.text.startsWith("⚠️") && !it.loading }.takeLast(14).forEach {
-            val c = (it.text + (it.imgPrompt?.let { p -> "\n[[IMAGE: $p]]" } ?: "")).trim()
+            val f = if (it.fileText != null) "[Attached file: ${it.fileName}]\n${it.fileText}\n[End of file]\n\n" else ""
+            val c = (f + it.text + (it.imgPrompt?.let { p -> "\n[[IMAGE: $p]]" } ?: "")).trim()
             a.put(JSONObject().put("role", if (it.user) "user" else "assistant").put("content", c))
         }
         return a.toString()
@@ -335,7 +378,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateSend() {
         send.setImageResource(if (busy) R.drawable.ic_stop else R.drawable.ic_send)
-        send.alpha = if (busy || input.text.isNotBlank()) 1f else .4f
+        send.alpha = if (busy || input.text.isNotBlank() || attachText != null) 1f else .4f
     }
 
     private fun refresh() {
@@ -393,7 +436,7 @@ class MainActivity : AppCompatActivity() {
         chats.forEach { c ->
             val m = JSONArray()
             c.msgs.filter { !it.loading }.forEach { x ->
-                m.put(JSONObject().put("u", x.user).put("t", x.text).put("i", x.image ?: "").put("w", x.wantsImage).put("p", x.imgPrompt ?: ""))
+                m.put(JSONObject().put("u", x.user).put("t", x.text).put("i", x.image ?: "").put("w", x.wantsImage).put("p", x.imgPrompt ?: "").put("fn", x.fileName ?: "").put("ft", x.fileText ?: ""))
             }
             a.put(JSONObject().put("id", c.id).put("title", c.title).put("m", m))
         }
@@ -409,7 +452,7 @@ class MainActivity : AppCompatActivity() {
                 val m = o.getJSONArray("m")
                 for (j in 0 until m.length()) {
                     val x = m.getJSONObject(j)
-                    c.msgs.add(Msg(x.getBoolean("u"), x.getString("t"), x.getString("i").ifEmpty { null }, x.getBoolean("w")).also { it.imgPrompt = x.optString("p").ifEmpty { null } })
+                    c.msgs.add(Msg(x.getBoolean("u"), x.getString("t"), x.getString("i").ifEmpty { null }, x.getBoolean("w")).also { it.imgPrompt = x.optString("p").ifEmpty { null }; it.fileName = x.optString("fn").ifEmpty { null }; it.fileText = x.optString("ft").ifEmpty { null } })
                 }
                 chats.add(c)
             }
@@ -427,7 +470,7 @@ class MainActivity : AppCompatActivity() {
         override fun onBindViewHolder(h: RecyclerView.ViewHolder, p: Int) {
             val m = cur.msgs[p]; val v = h.itemView
             val t = v.findViewById<TextView>(R.id.t)
-            if (m.user) { t.text = m.text; return }
+            if (m.user) { t.text = (if (m.fileName != null) "📎 ${m.fileName}\n" else "") + m.text; return }
             val st = shown(m.text)
             if (st.isBlank()) {
                 t.visibility = if (m.loading) View.VISIBLE else View.GONE
