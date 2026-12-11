@@ -1,0 +1,431 @@
+package com.perchat.app
+
+import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ContentValues
+import android.graphics.*
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
+import android.text.InputType
+import android.text.TextUtils
+import android.util.Base64
+import android.view.*
+import android.webkit.*
+import android.widget.*
+import androidx.activity.OnBackPressedCallback
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.widget.doOnTextChanged
+import androidx.drawerlayout.widget.DrawerLayout
+import androidx.recyclerview.widget.*
+import io.noties.markwon.Markwon
+import org.json.*
+import java.io.File
+import java.net.URL
+import kotlin.concurrent.thread
+
+private const val NEW = "New chat"
+private const val HOME = "https://perchance.org/api-bridge"
+private fun newId() = System.nanoTime().toString()
+
+class Msg(val user: Boolean, var text: String, var image: String? = null, val wantsImage: Boolean = false, var loading: Boolean = false)
+class Chat(val id: String, var title: String, val msgs: MutableList<Msg> = mutableListOf())
+
+class MainActivity : AppCompatActivity() {
+    private lateinit var web: WebView
+    private lateinit var list: RecyclerView
+    private lateinit var input: EditText
+    private lateinit var send: ImageButton
+    private lateinit var imgToggle: TextView
+    private lateinit var empty: View
+    private lateinit var drawer: DrawerLayout
+    private lateinit var panel: View
+    private lateinit var md: Markwon
+    private val prefs by lazy { getSharedPreferences("perchat", MODE_PRIVATE) }
+    private val ui = Handler(Looper.getMainLooper())
+    private val chats = mutableListOf<Chat>()
+    private var cur = Chat(newId(), NEW)
+    private val adapter = MsgAdapter()
+    private val chatAdapter = ChatListAdapter()
+    private val pending = mutableListOf<String>()
+    private var ready = false
+    private var busy = false
+    private var follow = true
+    private var imageMode = false
+    private var reqCounter = 0
+    private var activeReq = -1
+    private var activeMsg: Msg? = null
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    @SuppressLint("SetJavaScriptEnabled")
+    override fun onCreate(b: Bundle?) {
+        super.onCreate(b)
+        setContentView(R.layout.activity_main)
+        md = Markwon.create(this)
+        drawer = findViewById(R.id.drawer); list = findViewById(R.id.list); input = findViewById(R.id.input)
+        send = findViewById(R.id.send); imgToggle = findViewById(R.id.imgToggle); empty = findViewById(R.id.empty)
+        panel = findViewById(R.id.panel); web = findViewById(R.id.web)
+        loadChats()
+
+        list.layoutManager = LinearLayoutManager(this)
+        (list.itemAnimator as SimpleItemAnimator).supportsChangeAnimations = false
+        list.adapter = adapter
+        list.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) { follow = !rv.canScrollVertically(1) }
+        })
+        findViewById<RecyclerView>(R.id.chatList).apply { layoutManager = LinearLayoutManager(this@MainActivity); adapter = chatAdapter }
+
+        // greeting + suggestions
+        val h = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+        val g = findViewById<TextView>(R.id.greeting)
+        g.text = when { h < 12 -> "Good morning"; h < 18 -> "Good afternoon"; else -> "Good evening" }
+        g.post {
+            g.paint.shader = LinearGradient(0f, 0f, g.width.toFloat().coerceAtLeast(1f), 0f,
+                intArrayOf(0xFF4285F4.toInt(), 0xFF9B72CB.toInt(), 0xFFD96570.toInt()), null, Shader.TileMode.CLAMP)
+            g.invalidate()
+        }
+        val chips = findViewById<LinearLayout>(R.id.chips)
+        listOf(
+            Triple("Explain how black holes work", "Explain how black holes work", false),
+            Triple("Help me write a polite email", "Help me write a polite email declining an invitation", false),
+            Triple("Give me 5 weekend project ideas", "Give me 5 weekend project ideas", false),
+            Triple("🎨  A cozy cabin in a snowy forest", "A cozy cabin in a snowy forest at golden hour, detailed, cinematic", true)
+        ).forEach { (label, text, img) ->
+            chips.addView(TextView(this).apply {
+                this.text = label; setTextColor(0xFFE3E3E3.toInt()); textSize = 15f
+                setBackgroundResource(R.drawable.bg_suggest); setPadding(dp(18), dp(14), dp(18), dp(14))
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) }
+                setOnClickListener { setImageMode(img); send(text) }
+            })
+        }
+
+        // input
+        input.doOnTextChanged { _, _, _, _ -> updateSend() }
+        send.setOnClickListener { if (busy) stop() else send(input.text.toString()) }
+        imgToggle.setOnClickListener { setImageMode(!imageMode) }
+        findViewById<View>(R.id.menu).setOnClickListener { drawer.openDrawer(Gravity.START) }
+        findViewById<View>(R.id.newChat).setOnClickListener { newChat() }
+        findViewById<View>(R.id.drawerNew).setOnClickListener { newChat() }
+        findViewById<View>(R.id.bridgeShow).setOnClickListener { showPanel(true) }
+        findViewById<View>(R.id.panelClose).setOnClickListener { showPanel(false) }
+        findViewById<View>(R.id.bridgeUrl).setOnClickListener { askBridgeUrl() }
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (panel.layoutParams.width > 1) showPanel(false)
+                else if (drawer.isDrawerOpen(Gravity.START)) drawer.closeDrawers()
+                else { isEnabled = false; onBackPressedDispatcher.onBackPressed() }
+            }
+        })
+
+        // hidden bridge WebView
+        web.settings.javaScriptEnabled = true
+        web.settings.domStorageEnabled = true
+        CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
+        web.addJavascriptInterface(Bridge(), "Android")
+        web.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(v: WebView, url: String) {
+                if (Uri.parse(url).host == "perchance.org") findFrame(10) else poll()
+            }
+        }
+        web.loadUrl(prefs.getString("bridge", HOME) ?: HOME)
+        setImageMode(false)
+        refresh()
+    }
+
+    // ---------- bridge ----------
+    // perchance.org/<name> wraps the generator in an iframe; load the iframe URL directly
+    private fun findFrame(n: Int) {
+        web.evaluateJavascript("(function(){var f=document.querySelector('iframe');return f?f.src:''})()") { r ->
+            val src = (JSONTokener(r ?: "null").nextValue() as? String) ?: ""
+            if (src.startsWith("http")) web.loadUrl(src)
+            else if (n > 0) ui.postDelayed({ findFrame(n - 1) }, 700)
+        }
+    }
+
+    private fun poll() {
+        if (ready) return
+        web.evaluateJavascript("window.bridgeReady===true") {
+            if (it == "true") setReady() else ui.postDelayed({ poll() }, 1200)
+        }
+    }
+
+    private fun setReady() {
+        if (ready) return
+        ready = true
+        pending.forEach { web.evaluateJavascript(it, null) }
+        pending.clear(); refresh()
+    }
+
+    private fun exec(js: String) { if (ready) web.evaluateJavascript(js, null) else pending.add(js) }
+
+    inner class Bridge {
+        @JavascriptInterface fun onReady() { ui.post { setReady() } }
+        @JavascriptInterface fun onText(id: String, c: String) { ui.post { onChunk(id, c) } }
+        @JavascriptInterface fun onDone(id: String) { ui.post { onDoneMsg(id) } }
+        @JavascriptInterface fun onImage(id: String, url: String) { ui.post { onImageMsg(id, url) } }
+        @JavascriptInterface fun onError(id: String, msg: String) { ui.post { onErr(id, msg) } }
+    }
+
+    private fun mine(id: String) = busy && id == activeReq.toString() && activeMsg != null
+
+    private fun onChunk(id: String, s: String) {
+        if (!mine(id)) return
+        activeMsg!!.apply { text += s; loading = false }
+        touch()
+    }
+
+    private fun onDoneMsg(id: String) {
+        if (!mine(id)) return
+        activeMsg!!.apply { loading = false; if (text.isBlank() && image == null) text = "⚠️ Empty response. Try again." }
+        finish()
+    }
+
+    private fun onErr(id: String, msg: String) {
+        if (!mine(id)) return
+        activeMsg!!.apply { loading = false; text = (if (text.isBlank()) "" else text + "\n\n") + "⚠️ " + msg.take(300) }
+        finish()
+    }
+
+    private fun onImageMsg(id: String, u: String) {
+        if (!mine(id)) return
+        val m = activeMsg!!
+        thread {
+            val bytes = try {
+                if (u.startsWith("data:")) Base64.decode(u.substringAfter("base64,"), Base64.DEFAULT) else URL(u).readBytes()
+            } catch (e: Exception) { null }
+            runOnUiThread {
+                if (id != activeReq.toString()) return@runOnUiThread
+                if (bytes == null) { m.loading = false; m.text = "⚠️ Couldn't load the image." }
+                else {
+                    val f = File(filesDir, "img_${System.nanoTime()}.png"); f.writeBytes(bytes)
+                    m.loading = false; m.image = f.path
+                }
+                finish()
+            }
+        }
+    }
+
+    private fun finish() { busy = false; activeMsg = null; save(); refresh() }
+
+    // ---------- chat logic ----------
+    private fun send(text: String) {
+        val t = text.trim()
+        if (t.isEmpty() || busy) return
+        cur.msgs.add(Msg(true, t))
+        if (cur.title == NEW) cur.title = t.take(32)
+        if (!chats.contains(cur)) chats.add(0, cur)
+        val ai = Msg(false, "", wantsImage = imageMode, loading = true)
+        cur.msgs.add(ai)
+        input.setText("")
+        follow = true
+        go(ai, t)
+        refresh()
+    }
+
+    private fun go(ai: Msg, t: String) {
+        busy = true; activeMsg = ai; activeReq = ++reqCounter
+        val id = activeReq.toString()
+        exec(if (ai.wantsImage) "makeImage('$id',${JSONObject.quote(t)},'')" else "askText('$id',${JSONObject.quote(history())})")
+    }
+
+    private fun history(): String {
+        val a = JSONArray()
+        cur.msgs.filter { it.text.isNotBlank() && !it.text.startsWith("⚠️") && !it.loading }.takeLast(14).forEach {
+            a.put(JSONObject().put("role", if (it.user) "user" else "assistant").put("content", it.text))
+        }
+        return a.toString()
+    }
+
+    private fun stop() {
+        activeMsg?.apply { loading = false; if (text.isBlank() && image == null) text = "Stopped." }
+        activeReq = -1; finish()
+    }
+
+    private fun retry() {
+        if (busy) return
+        val last = cur.msgs.lastOrNull() ?: return
+        val u = cur.msgs.getOrNull(cur.msgs.size - 2) ?: return
+        if (last.user || !u.user) return
+        cur.msgs.removeAt(cur.msgs.size - 1)
+        val ai = Msg(false, "", wantsImage = last.wantsImage, loading = true)
+        cur.msgs.add(ai); follow = true
+        go(ai, u.text); refresh()
+    }
+
+    private fun newChat() { cur = Chat(newId(), NEW); follow = true; drawer.closeDrawers(); refresh() }
+    private fun openChat(c: Chat) { cur = c; follow = true; drawer.closeDrawers(); refresh() }
+
+    private fun deleteChat(c: Chat) {
+        AlertDialog.Builder(this).setTitle("Delete chat?").setMessage(c.title)
+            .setPositiveButton("Delete") { _, _ ->
+                c.msgs.forEach { it.image?.let { p -> File(p).delete() } }
+                chats.remove(c); if (c === cur) cur = Chat(newId(), NEW)
+                save(); refresh()
+            }.setNegativeButton("Cancel", null).show()
+    }
+
+    // ---------- ui helpers ----------
+    private fun setImageMode(on: Boolean) {
+        imageMode = on
+        imgToggle.isSelected = on
+        imgToggle.setTextColor(if (on) 0xFFA8C7FA.toInt() else 0xFF9AA0A6.toInt())
+        input.hint = if (on) "Describe an image…" else "Message PerChat"
+    }
+
+    private fun updateSend() {
+        send.setImageResource(if (busy) R.drawable.ic_stop else R.drawable.ic_send)
+        send.alpha = if (busy || input.text.isNotBlank()) 1f else .4f
+    }
+
+    private fun refresh() {
+        empty.visibility = if (cur.msgs.isEmpty()) View.VISIBLE else View.GONE
+        adapter.notifyDataSetChanged(); chatAdapter.notifyDataSetChanged()
+        updateSend()
+        if (follow) list.post { list.scrollBy(0, 100000) }
+    }
+
+    private fun touch() {
+        val i = cur.msgs.size - 1
+        if (i < 0) return
+        adapter.notifyItemChanged(i)
+        if (follow) list.post { list.scrollBy(0, 100000) }
+    }
+
+    private fun showPanel(on: Boolean) {
+        findViewById<View>(R.id.panelHead).visibility = if (on) View.VISIBLE else View.GONE
+        panel.layoutParams = FrameLayout.LayoutParams(if (on) -1 else 1, if (on) -1 else 1)
+        drawer.closeDrawers()
+    }
+
+    private fun askBridgeUrl() {
+        val e = EditText(this).apply { setText(prefs.getString("bridge", HOME)); inputType = InputType.TYPE_TEXT_VARIATION_URI; setPadding(dp(24), dp(16), dp(24), dp(16)) }
+        AlertDialog.Builder(this).setTitle("Bridge URL").setView(e)
+            .setPositiveButton("Save") { _, _ ->
+                val u = e.text.toString().trim().ifEmpty { HOME }
+                prefs.edit().putString("bridge", u).apply()
+                ready = false; web.loadUrl(u); refresh()
+            }.setNegativeButton("Cancel", null).show()
+    }
+
+    private fun copy(t: String) {
+        (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("reply", t))
+        Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun saveImage(path: String) {
+        val cv = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, "PerChat_${System.currentTimeMillis()}.png")
+            put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/PerChat")
+        }
+        val u = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv)
+        val bmp = BitmapFactory.decodeFile(path)
+        if (u != null && bmp != null) {
+            contentResolver.openOutputStream(u)?.use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            Toast.makeText(this, "Saved to Pictures/PerChat", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    // ---------- storage ----------
+    private fun save() {
+        val a = JSONArray()
+        chats.forEach { c ->
+            val m = JSONArray()
+            c.msgs.filter { !it.loading }.forEach { x ->
+                m.put(JSONObject().put("u", x.user).put("t", x.text).put("i", x.image ?: "").put("w", x.wantsImage))
+            }
+            a.put(JSONObject().put("id", c.id).put("title", c.title).put("m", m))
+        }
+        prefs.edit().putString("chats", a.toString()).apply()
+    }
+
+    private fun loadChats() {
+        try {
+            val a = JSONArray(prefs.getString("chats", "[]"))
+            for (i in 0 until a.length()) {
+                val o = a.getJSONObject(i)
+                val c = Chat(o.getString("id"), o.getString("title"))
+                val m = o.getJSONArray("m")
+                for (j in 0 until m.length()) {
+                    val x = m.getJSONObject(j)
+                    c.msgs.add(Msg(x.getBoolean("u"), x.getString("t"), x.getString("i").ifEmpty { null }, x.getBoolean("w")))
+                }
+                chats.add(c)
+            }
+        } catch (_: Exception) {}
+    }
+
+    // ---------- adapters ----------
+    inner class MsgAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+        override fun getItemCount() = cur.msgs.size
+        override fun getItemViewType(position: Int) = if (cur.msgs[position].user) 0 else 1
+        override fun onCreateViewHolder(parent: ViewGroup, type: Int): RecyclerView.ViewHolder {
+            val v = LayoutInflater.from(parent.context).inflate(if (type == 0) R.layout.item_user else R.layout.item_ai, parent, false)
+            return object : RecyclerView.ViewHolder(v) {}
+        }
+        override fun onBindViewHolder(h: RecyclerView.ViewHolder, p: Int) {
+            val m = cur.msgs[p]; val v = h.itemView
+            val t = v.findViewById<TextView>(R.id.t)
+            if (m.user) { t.text = m.text; return }
+            if (m.text.isBlank()) {
+                t.visibility = if (m.loading) View.VISIBLE else View.GONE
+                t.alpha = .6f
+                t.text = when {
+                    !ready -> "Connecting to Perchance…"
+                    m.wantsImage -> "Creating image…"
+                    else -> "Thinking…"
+                }
+            } else { t.visibility = View.VISIBLE; t.alpha = 1f; md.setMarkdown(t, m.text) }
+
+            val img = v.findViewById<ImageView>(R.id.img)
+            val path = m.image
+            if (path != null) {
+                img.visibility = View.VISIBLE
+                img.setImageBitmap(BitmapFactory.decodeFile(path))
+                img.clipToOutline = true
+                img.outlineProvider = object : ViewOutlineProvider() {
+                    override fun getOutline(view: View, o: Outline) { o.setRoundRect(0, 0, view.width, view.height, dp(16).toFloat()) }
+                }
+            } else img.visibility = View.GONE
+
+            v.findViewById<View>(R.id.actions).visibility = if (m.loading) View.GONE else View.VISIBLE
+            v.findViewById<View>(R.id.copy).apply {
+                visibility = if (m.text.isBlank()) View.GONE else View.VISIBLE
+                setOnClickListener { copy(m.text) }
+            }
+            v.findViewById<View>(R.id.save).apply {
+                visibility = if (path != null) View.VISIBLE else View.GONE
+                setOnClickListener { path?.let { saveImage(it) } }
+            }
+            v.findViewById<View>(R.id.retry).apply {
+                visibility = if (p == cur.msgs.size - 1 && !busy) View.VISIBLE else View.GONE
+                setOnClickListener { retry() }
+            }
+        }
+    }
+
+    inner class ChatListAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+        override fun getItemCount() = chats.size
+        override fun onCreateViewHolder(parent: ViewGroup, type: Int): RecyclerView.ViewHolder {
+            val tv = TextView(parent.context).apply {
+                layoutParams = RecyclerView.LayoutParams(-1, dp(44)); gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(24), 0, dp(24), 0); setTextColor(0xFFE3E3E3.toInt()); textSize = 15f
+                maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setBackgroundResource(R.drawable.bg_row)
+            }
+            return object : RecyclerView.ViewHolder(tv) {}
+        }
+        override fun onBindViewHolder(h: RecyclerView.ViewHolder, p: Int) {
+            val c = chats[p]
+            (h.itemView as TextView).apply {
+                text = c.title; isActivated = c === cur
+                setOnClickListener { openChat(c) }
+                setOnLongClickListener { deleteChat(c); true }
+            }
+        }
+    }
+}

@@ -1,0 +1,9 @@
+<resources>
+    <color name="bg">#131314</color>
+    <color name="surface">#1E1F20</color>
+    <color name="bubble">#2B2C2E</color>
+    <color name="stroke">#3C4043</color>
+    <color name="text">#E3E3E3</color>
+    <color name="dim">#9AA0A6</color>
+    <color name="accent">#A8C7FA</color>
+</resources>
