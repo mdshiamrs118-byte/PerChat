@@ -51,7 +51,9 @@ class MainActivity : AppCompatActivity() {
     private var cur = Chat(newId(), NEW)
     private val adapter = MsgAdapter()
     private val chatAdapter = ChatListAdapter()
-    private val pending = mutableListOf<String>()
+    private val pending = mutableListOf<JSONObject>()
+    private val token = java.util.UUID.randomUUID().toString().take(8)
+    private fun key() = "$token-$activeReq"
     private var ready = false
     private var busy = false
     private var follow = true
@@ -61,7 +63,7 @@ class MainActivity : AppCompatActivity() {
     private var activeMsg: Msg? = null
     private val logs = ArrayDeque<String>()
     private val watch = Runnable {
-        if (busy) onErr(activeReq.toString(), "No response from the bridge (timed out). Open the menu, tap Show bridge page and look for a verification box, or check Bridge log.")
+        if (busy) onErr(key(), "No response from the bridge (timed out). Open the menu, tap Show bridge page and look for a verification box, or check Bridge log.")
     }
     private fun arm(ms: Long) { ui.removeCallbacks(watch); ui.postDelayed(watch, ms) }
     private fun addLog(s: String) { logs.addLast(s.take(500)); while (logs.size > 80) logs.removeFirst() }
@@ -147,7 +149,7 @@ class MainActivity : AppCompatActivity() {
         }
         web.webViewClient = object : WebViewClient() {
             override fun onPageFinished(v: WebView, url: String) {
-                if (Uri.parse(url).host == "perchance.org") findFrame(10) else poll()
+                ui.postDelayed({ if (!ready) setReady() }, 8000)
             }
         }
         web.loadUrl(prefs.getString("bridge", HOME) ?: HOME)
@@ -156,30 +158,23 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ---------- bridge ----------
-    // perchance.org/<name> wraps the generator in an iframe; load the iframe URL directly
-    private fun findFrame(n: Int) {
-        web.evaluateJavascript("(function(){var f=document.querySelector('iframe');return f?f.src:''})()") { r ->
-            val src = (JSONTokener(r ?: "null").nextValue() as? String) ?: ""
-            if (src.startsWith("http")) web.loadUrl(src)
-            else if (n > 0) ui.postDelayed({ findFrame(n - 1) }, 700)
-        }
-    }
-
-    private fun poll() {
-        if (ready) return
-        web.evaluateJavascript("window.bridgeReady===true") {
-            if (it == "true") setReady() else ui.postDelayed({ poll() }, 1200)
-        }
-    }
-
+    // The generator runs in a child iframe of perchance.org/<name>; we reach it with postMessage.
     private fun setReady() {
         if (ready) return
         ready = true
-        pending.forEach { web.evaluateJavascript(it, null) }
+        pending.forEach { post(it) }
         pending.clear(); refresh()
     }
 
-    private fun exec(js: String) { if (ready) web.evaluateJavascript(js, null) else pending.add(js) }
+    private fun exec(m: JSONObject) { if (ready) post(m) else pending.add(m) }
+
+    private fun post(m: JSONObject) {
+        val js = "(function(m){try{if(window.__pcHandle){window.__pcHandle(m);return;}}catch(e){}" +
+            "var fs=document.querySelectorAll('iframe');" +
+            "for(var i=0;i<fs.length;i++){try{var u=new URL(fs[i].src);" +
+            "if(u.hostname.endsWith('.perchance.org')&&u.hostname.indexOf('ad-sandbox')<0){fs[i].contentWindow.postMessage({pc:1,m:m},'*');}}catch(e){}}})(" + m.toString() + ")"
+        web.evaluateJavascript(js, null)
+    }
 
     inner class Bridge {
         @JavascriptInterface fun onLog(m: String) { ui.post { addLog(m) } }
@@ -190,7 +185,7 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface fun onError(id: String, msg: String) { ui.post { onErr(id, msg) } }
     }
 
-    private fun mine(id: String) = busy && id == activeReq.toString() && activeMsg != null
+    private fun mine(id: String) = busy && id == key() && activeMsg != null
 
     private fun onChunk(id: String, s: String) {
         if (!mine(id)) return
@@ -218,7 +213,7 @@ class MainActivity : AppCompatActivity() {
                 if (u.startsWith("data:")) Base64.decode(u.substringAfter("base64,"), Base64.DEFAULT) else URL(u).readBytes()
             } catch (e: Exception) { null }
             runOnUiThread {
-                if (id != activeReq.toString()) return@runOnUiThread
+                if (id != key()) return@runOnUiThread
                 if (bytes == null) { m.loading = false; m.text = "⚠️ Couldn't load the image." }
                 else {
                     val f = File(filesDir, "img_${System.nanoTime()}.png"); f.writeBytes(bytes)
@@ -248,8 +243,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun go(ai: Msg, t: String) {
         busy = true; activeMsg = ai; activeReq = ++reqCounter
-        val id = activeReq.toString()
-        exec(if (ai.wantsImage) "makeImage('$id',${JSONObject.quote(t)},'')" else "askText('$id',${JSONObject.quote(history())})")
+        val m = JSONObject().put("id", key())
+        if (ai.wantsImage) m.put("type", "image").put("p", t).put("n", "") else m.put("type", "text").put("h", history())
+        exec(m)
         arm(if (ai.wantsImage) 120000 else 45000)
     }
 
