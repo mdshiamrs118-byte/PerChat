@@ -38,6 +38,7 @@ class Msg(val user: Boolean, var text: String, var image: String? = null, val wa
     var imgPrompt: String? = null
     var fileName: String? = null
     var fileText: String? = null
+    var imgAttach: String? = null
     var genning = false
 }
 class Chat(val id: String, var title: String, val msgs: MutableList<Msg> = mutableListOf())
@@ -93,12 +94,22 @@ class MainActivity : AppCompatActivity() {
     private var activeMsg: Msg? = null
     private var attachName: String? = null
     private var attachText: String? = null
+    private var attachImg: String? = null
     private lateinit var attachChip: TextView
     private val pick = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) loadAttach(uri) }
 
     private fun loadAttach(uri: Uri) {
         thread {
             var name = "file"
+            if ((contentResolver.getType(uri) ?: "").startsWith("image/")) {
+                try { contentResolver.query(uri, null, null, null, null)?.use { c -> if (c.moveToFirst()) { val i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME); if (i >= 0) name = c.getString(i) } } } catch (_: Exception) {}
+                val path = try { saveScaled(uri) } catch (_: Throwable) { null }
+                runOnUiThread {
+                    if (path == null) toast("Couldn't read that image")
+                    else { attachImg?.let { File(it).delete() }; attachImg = path; attachName = name; attachText = null; showChip() }
+                }
+                return@thread
+            }
             try { contentResolver.query(uri, null, null, null, null)?.use { c -> if (c.moveToFirst()) { val i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME); if (i >= 0) name = c.getString(i) } } } catch (_: Exception) {}
             val bytes = try { contentResolver.openInputStream(uri)?.use { it.readBytes() } } catch (_: Exception) { null }
             runOnUiThread {
@@ -109,6 +120,7 @@ class MainActivity : AppCompatActivity() {
                     else -> {
                         var t = String(bytes, Charsets.UTF_8)
                         if (t.length > 20000) t = t.take(20000) + "\n…[file truncated]"
+                        attachImg?.let { File(it).delete() }; attachImg = null
                         attachName = name; attachText = t; showChip()
                     }
                 }
@@ -116,9 +128,28 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // decode, shrink to max 1024px and store as JPEG (keeps the request small)
+    private fun saveScaled(uri: Uri): String? {
+        val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, o) }
+        var ss = 1
+        while (o.outWidth / ss > 2048 || o.outHeight / ss > 2048) ss *= 2
+        val o2 = BitmapFactory.Options().apply { inSampleSize = ss }
+        val bmp = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, o2) } ?: return null
+        val sc = 1024f / maxOf(bmp.width, bmp.height)
+        val out = if (sc < 1f) Bitmap.createScaledBitmap(bmp, (bmp.width * sc).toInt(), (bmp.height * sc).toInt(), true) else bmp
+        val f = File(filesDir, "att_${System.nanoTime()}.jpg")
+        f.outputStream().use { out.compress(Bitmap.CompressFormat.JPEG, 85, it) }
+        return f.path
+    }
+
+    private fun dataUrl(path: String): String? = try {
+        "data:image/jpeg;base64," + Base64.encodeToString(File(path).readBytes(), Base64.NO_WRAP)
+    } catch (_: Exception) { null }
+
     private fun showChip() {
         attachChip.visibility = if (attachName == null) View.GONE else View.VISIBLE
-        attachChip.text = "📄 $attachName  ✕"
+        attachChip.text = (if (attachImg != null) "🖼 " else "📄 ") + "$attachName  ✕"
         updateSend()
     }
 
@@ -150,7 +181,7 @@ class MainActivity : AppCompatActivity() {
         panel = findViewById(R.id.panel); web = findViewById(R.id.web)
         attachChip = findViewById(R.id.attachChip)
         findViewById<View>(R.id.attach).setOnClickListener { pick.launch(arrayOf("*/*")) }
-        attachChip.setOnClickListener { attachName = null; attachText = null; showChip() }
+        attachChip.setOnClickListener { attachImg?.let { File(it).delete() }; attachImg = null; attachName = null; attachText = null; showChip() }
         loadChats()
 
         list.layoutManager = LinearLayoutManager(this)
@@ -305,10 +336,10 @@ class MainActivity : AppCompatActivity() {
     // ---------- chat logic ----------
     private fun send(text: String) {
         val t = text.trim()
-        if ((t.isEmpty() && attachText == null) || busy) return
-        val um = Msg(true, t.ifEmpty { "Please read the attached file." })
-        um.fileName = attachName; um.fileText = attachText
-        attachName = null; attachText = null; showChip()
+        if ((t.isEmpty() && attachText == null && attachImg == null) || busy) return
+        val um = Msg(true, t.ifEmpty { if (attachImg != null) "What do you see in this image?" else "Please read the attached file." })
+        um.fileName = if (attachImg == null) attachName else null; um.fileText = attachText; um.imgAttach = attachImg
+        attachName = null; attachText = null; attachImg = null; showChip()
         cur.msgs.add(um)
         if (cur.title == NEW) cur.title = (t.ifEmpty { um.fileName ?: NEW }).take(32)
         if (!chats.contains(cur)) chats.add(0, cur)
@@ -316,14 +347,18 @@ class MainActivity : AppCompatActivity() {
         cur.msgs.add(ai)
         input.setText("")
         follow = true
-        go(ai, um.text)
+        go(ai, um.text, um)
         refresh()
     }
 
-    private fun go(ai: Msg, t: String) {
+    private fun go(ai: Msg, t: String, um: Msg? = null) {
         busy = true; activeMsg = ai; activeReq = ++reqCounter
         val m = JSONObject().put("id", key())
-        if (ai.wantsImage) { ai.imgPrompt = t; m.put("type", "image").put("p", t).put("n", "") } else m.put("type", "text").put("h", history())
+        if (ai.wantsImage) { ai.imgPrompt = t; m.put("type", "image").put("p", t).put("n", "") }
+        else {
+            m.put("type", "text").put("h", history())
+            um?.imgAttach?.let { pth -> dataUrl(pth)?.let { du -> m.put("img", du) } }
+        }
         exec(m)
         arm(if (ai.wantsImage) 120000 else 45000)
     }
@@ -333,7 +368,8 @@ class MainActivity : AppCompatActivity() {
         a.put(JSONObject().put("role", "user").put("content", rules))
         a.put(JSONObject().put("role", "assistant").put("content", "Understood."))
         cur.msgs.filter { (it.text.isNotBlank() || it.imgPrompt != null) && !it.text.startsWith("⚠️") && !it.loading }.takeLast(14).forEach {
-            val f = if (it.fileText != null) "[Attached file: ${it.fileName}]\n${it.fileText}\n[End of file]\n\n" else ""
+            val ia = if (it.imgAttach != null) "[The user attached an image at this point]\n" else ""
+            val f = ia + if (it.fileText != null) "[Attached file: ${it.fileName}]\n${it.fileText}\n[End of file]\n\n" else ""
             val c = (f + it.text + (it.imgPrompt?.let { p -> "\n[[IMAGE: $p]]" } ?: "")).trim()
             a.put(JSONObject().put("role", if (it.user) "user" else "assistant").put("content", c))
         }
@@ -353,7 +389,7 @@ class MainActivity : AppCompatActivity() {
         cur.msgs.removeAt(cur.msgs.size - 1)
         val ai = Msg(false, "", wantsImage = last.wantsImage, loading = true)
         cur.msgs.add(ai); follow = true
-        go(ai, u.text); refresh()
+        go(ai, u.text, u); refresh()
     }
 
     private fun newChat() { cur = Chat(newId(), NEW); follow = true; drawer.closeDrawers(); refresh() }
@@ -378,7 +414,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateSend() {
         send.setImageResource(if (busy) R.drawable.ic_stop else R.drawable.ic_send)
-        send.alpha = if (busy || input.text.isNotBlank() || attachText != null) 1f else .4f
+        send.alpha = if (busy || input.text.isNotBlank() || attachText != null || attachImg != null) 1f else .4f
     }
 
     private fun refresh() {
@@ -436,7 +472,7 @@ class MainActivity : AppCompatActivity() {
         chats.forEach { c ->
             val m = JSONArray()
             c.msgs.filter { !it.loading }.forEach { x ->
-                m.put(JSONObject().put("u", x.user).put("t", x.text).put("i", x.image ?: "").put("w", x.wantsImage).put("p", x.imgPrompt ?: "").put("fn", x.fileName ?: "").put("ft", x.fileText ?: ""))
+                m.put(JSONObject().put("u", x.user).put("t", x.text).put("i", x.image ?: "").put("w", x.wantsImage).put("p", x.imgPrompt ?: "").put("fn", x.fileName ?: "").put("ft", x.fileText ?: "").put("ia", x.imgAttach ?: ""))
             }
             a.put(JSONObject().put("id", c.id).put("title", c.title).put("m", m))
         }
@@ -452,7 +488,7 @@ class MainActivity : AppCompatActivity() {
                 val m = o.getJSONArray("m")
                 for (j in 0 until m.length()) {
                     val x = m.getJSONObject(j)
-                    c.msgs.add(Msg(x.getBoolean("u"), x.getString("t"), x.getString("i").ifEmpty { null }, x.getBoolean("w")).also { it.imgPrompt = x.optString("p").ifEmpty { null }; it.fileName = x.optString("fn").ifEmpty { null }; it.fileText = x.optString("ft").ifEmpty { null } })
+                    c.msgs.add(Msg(x.getBoolean("u"), x.getString("t"), x.getString("i").ifEmpty { null }, x.getBoolean("w")).also { it.imgPrompt = x.optString("p").ifEmpty { null }; it.fileName = x.optString("fn").ifEmpty { null }; it.fileText = x.optString("ft").ifEmpty { null }; it.imgAttach = x.optString("ia").ifEmpty { null } })
                 }
                 chats.add(c)
             }
@@ -470,7 +506,16 @@ class MainActivity : AppCompatActivity() {
         override fun onBindViewHolder(h: RecyclerView.ViewHolder, p: Int) {
             val m = cur.msgs[p]; val v = h.itemView
             val t = v.findViewById<TextView>(R.id.t)
-            if (m.user) { t.text = (if (m.fileName != null) "📎 ${m.fileName}\n" else "") + m.text; return }
+            if (m.user) {
+                val pic = v.findViewById<ImageView>(R.id.uimg)
+                val ip = m.imgAttach
+                if (ip != null) {
+                    pic.visibility = View.VISIBLE; pic.setImageBitmap(BitmapFactory.decodeFile(ip))
+                    pic.clipToOutline = true
+                    pic.outlineProvider = object : ViewOutlineProvider() { override fun getOutline(view: View, o: Outline) { o.setRoundRect(0, 0, view.width, view.height, dp(16).toFloat()) } }
+                } else pic.visibility = View.GONE
+                t.text = (if (m.fileName != null) "📎 ${m.fileName}\n" else "") + m.text; return
+            }
             val st = shown(m.text)
             if (st.isBlank()) {
                 t.visibility = if (m.loading) View.VISIBLE else View.GONE

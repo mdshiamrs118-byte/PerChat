@@ -1,3 +1,4 @@
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="end" android:paddingStart="56dp" android:paddingEnd="16dp" android:paddingTop="8dp" android:paddingBottom="8dp">
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:gravity="end" android:paddingStart="56dp" android:paddingEnd="16dp" android:paddingTop="8dp" android:paddingBottom="8dp">
+    <ImageView android:id="@+id/uimg" android:layout_width="180dp" android:layout_height="wrap_content" android:layout_marginBottom="6dp" android:adjustViewBounds="true" android:maxHeight="240dp" android:visibility="gone"/>
     <TextView android:id="@+id/t" android:layout_width="wrap_content" android:layout_height="wrap_content" android:background="@drawable/bg_user" android:paddingStart="16dp" android:paddingEnd="16dp" android:paddingTop="10dp" android:paddingBottom="10dp" android:textColor="@color/text" android:textSize="16sp" android:textIsSelectable="true"/>
 </LinearLayout>
