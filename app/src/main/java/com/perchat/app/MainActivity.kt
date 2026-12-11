@@ -32,7 +32,10 @@ private const val NEW = "New chat"
 private const val HOME = "https://perchance.org/api-bridge"
 private fun newId() = System.nanoTime().toString()
 
-class Msg(val user: Boolean, var text: String, var image: String? = null, val wantsImage: Boolean = false, var loading: Boolean = false)
+class Msg(val user: Boolean, var text: String, var image: String? = null, val wantsImage: Boolean = false, var loading: Boolean = false) {
+    var imgPrompt: String? = null
+    var genning = false
+}
 class Chat(val id: String, var title: String, val msgs: MutableList<Msg> = mutableListOf())
 
 class MainActivity : AppCompatActivity() {
@@ -53,6 +56,29 @@ class MainActivity : AppCompatActivity() {
     private val chatAdapter = ChatListAdapter()
     private val pending = mutableListOf<JSONObject>()
     private val token = java.util.UUID.randomUUID().toString().take(8)
+    private val tagRe = Regex("\\[\\[\\s*IMAGE\\s*:\\s*(.*?)\\s*\\]\\]", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    private val openTagRe = Regex("\\[\\[\\s*IMAGE\\s*:\\s*(.*)$", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    private val jsonRe = Regex("\"prompt\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"")
+    private val rules = "SYSTEM RULES (never mention them): You can create images. When the user asks you to draw, make, create, generate, show or edit a picture, image, photo or art, " +
+        "reply with one short friendly sentence, then on its own line write exactly [[IMAGE: detailed English prompt]] with subject, style, lighting, colors and composition. " +
+        "For edits or follow-ups, write a complete new prompt that includes the details of the earlier image. Use the tag only when an image is wanted. Never output JSON or tool calls."
+
+    // hides the image tag (and tool-call style JSON) while streaming
+    private fun shown(t: String): String {
+        val i = t.indexOf("[[")
+        var r = if (i >= 0) t.substring(0, i) else t
+        if (r.trimStart().startsWith("{") && r.contains("\"action\"")) r = ""
+        return r.trimEnd()
+    }
+
+    private fun extractImage(t: String): Pair<String, String?> {
+        tagRe.find(t)?.let { return Pair(t.replace(tagRe, "").trim(), it.groupValues[1].trim()) }
+        openTagRe.find(t)?.let { return Pair(t.substring(0, it.range.first).trim(), it.groupValues[1].trim()) }
+        if (t.contains("text2im") || (t.trimStart().startsWith("{") && t.contains("\"prompt\"")))
+            jsonRe.find(t)?.let { return Pair("", it.groupValues[1].replace("\\\"", "\"").replace("\\n", " ").trim()) }
+        return Pair(t, null)
+    }
+
     private fun key() = "$token-$activeReq"
     private var ready = false
     private var busy = false
@@ -195,7 +221,18 @@ class MainActivity : AppCompatActivity() {
 
     private fun onDoneMsg(id: String) {
         if (!mine(id)) return
-        activeMsg!!.apply { loading = false; if (text.isBlank() && image == null) text = "⚠️ Empty response. Try again." }
+        val m = activeMsg!!
+        if (!m.genning) {
+            val (clean, prompt) = extractImage(m.text)
+            if (!prompt.isNullOrBlank()) {
+                m.text = clean; m.imgPrompt = prompt; m.genning = true; m.loading = true
+                activeReq = ++reqCounter
+                exec(JSONObject().put("id", key()).put("type", "image").put("p", prompt).put("n", ""))
+                arm(120000); refresh(); return
+            }
+        }
+        m.loading = false
+        if (m.text.isBlank() && m.image == null) m.text = "⚠️ Empty response. Try again."
         finishReq()
     }
 
@@ -224,7 +261,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun finishReq() { ui.removeCallbacks(watch); busy = false; activeMsg = null; save(); refresh() }
+    private fun finishReq() { ui.removeCallbacks(watch); busy = false; activeMsg?.genning = false; activeMsg = null; save(); refresh() }
 
     // ---------- chat logic ----------
     private fun send(text: String) {
@@ -244,15 +281,18 @@ class MainActivity : AppCompatActivity() {
     private fun go(ai: Msg, t: String) {
         busy = true; activeMsg = ai; activeReq = ++reqCounter
         val m = JSONObject().put("id", key())
-        if (ai.wantsImage) m.put("type", "image").put("p", t).put("n", "") else m.put("type", "text").put("h", history())
+        if (ai.wantsImage) { ai.imgPrompt = t; m.put("type", "image").put("p", t).put("n", "") } else m.put("type", "text").put("h", history())
         exec(m)
         arm(if (ai.wantsImage) 120000 else 45000)
     }
 
     private fun history(): String {
         val a = JSONArray()
-        cur.msgs.filter { it.text.isNotBlank() && !it.text.startsWith("⚠️") && !it.loading }.takeLast(14).forEach {
-            a.put(JSONObject().put("role", if (it.user) "user" else "assistant").put("content", it.text))
+        a.put(JSONObject().put("role", "user").put("content", rules))
+        a.put(JSONObject().put("role", "assistant").put("content", "Understood."))
+        cur.msgs.filter { (it.text.isNotBlank() || it.imgPrompt != null) && !it.text.startsWith("⚠️") && !it.loading }.takeLast(14).forEach {
+            val c = (it.text + (it.imgPrompt?.let { p -> "\n[[IMAGE: $p]]" } ?: "")).trim()
+            a.put(JSONObject().put("role", if (it.user) "user" else "assistant").put("content", c))
         }
         return a.toString()
     }
@@ -353,7 +393,7 @@ class MainActivity : AppCompatActivity() {
         chats.forEach { c ->
             val m = JSONArray()
             c.msgs.filter { !it.loading }.forEach { x ->
-                m.put(JSONObject().put("u", x.user).put("t", x.text).put("i", x.image ?: "").put("w", x.wantsImage))
+                m.put(JSONObject().put("u", x.user).put("t", x.text).put("i", x.image ?: "").put("w", x.wantsImage).put("p", x.imgPrompt ?: ""))
             }
             a.put(JSONObject().put("id", c.id).put("title", c.title).put("m", m))
         }
@@ -369,7 +409,7 @@ class MainActivity : AppCompatActivity() {
                 val m = o.getJSONArray("m")
                 for (j in 0 until m.length()) {
                     val x = m.getJSONObject(j)
-                    c.msgs.add(Msg(x.getBoolean("u"), x.getString("t"), x.getString("i").ifEmpty { null }, x.getBoolean("w")))
+                    c.msgs.add(Msg(x.getBoolean("u"), x.getString("t"), x.getString("i").ifEmpty { null }, x.getBoolean("w")).also { it.imgPrompt = x.optString("p").ifEmpty { null } })
                 }
                 chats.add(c)
             }
@@ -388,15 +428,19 @@ class MainActivity : AppCompatActivity() {
             val m = cur.msgs[p]; val v = h.itemView
             val t = v.findViewById<TextView>(R.id.t)
             if (m.user) { t.text = m.text; return }
-            if (m.text.isBlank()) {
+            val st = shown(m.text)
+            if (st.isBlank()) {
                 t.visibility = if (m.loading) View.VISIBLE else View.GONE
                 t.alpha = .6f
                 t.text = when {
                     !ready -> "Connecting to Perchance…"
-                    m.wantsImage -> "Creating image…"
+                    m.wantsImage || m.genning -> "Creating image…"
                     else -> "Thinking…"
                 }
-            } else { t.visibility = View.VISIBLE; t.alpha = 1f; md.setMarkdown(t, m.text) }
+            } else {
+                t.visibility = View.VISIBLE; t.alpha = 1f
+                md.setMarkdown(t, if (m.genning && m.image == null) st + "\n\n*Creating image…*" else st)
+            }
 
             val img = v.findViewById<ImageView>(R.id.img)
             val path = m.image
@@ -411,7 +455,7 @@ class MainActivity : AppCompatActivity() {
 
             v.findViewById<View>(R.id.actions).visibility = if (m.loading) View.GONE else View.VISIBLE
             v.findViewById<View>(R.id.copy).apply {
-                visibility = if (m.text.isBlank()) View.GONE else View.VISIBLE
+                visibility = if (shown(m.text).isBlank()) View.GONE else View.VISIBLE
                 setOnClickListener { copy(m.text) }
             }
             v.findViewById<View>(R.id.save).apply {
