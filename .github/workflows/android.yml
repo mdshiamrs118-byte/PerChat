@@ -12,6 +12,13 @@ jobs:
         with: { distribution: temurin, java-version: 17 }
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: 8.7 }
+      - name: Fetch sherpa-onnx native libraries (offline neural voices)
+        run: |
+          curl -fsSL -o sherpa.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.12.20/sherpa-onnx-v1.12.20-android.tar.bz2
+          mkdir -p app/src/main
+          tar -xjf sherpa.tar.bz2 -C app/src/main ./jniLibs/arm64-v8a ./jniLibs/armeabi-v7a
+          find app/src/main/jniLibs -name README.md -delete
+          ls -R app/src/main/jniLibs
       - run: gradle assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4
         with:

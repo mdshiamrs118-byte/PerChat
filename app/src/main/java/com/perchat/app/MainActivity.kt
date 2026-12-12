@@ -58,6 +58,8 @@ class MainActivity : AppCompatActivity() {
     private val chats = mutableListOf<Chat>()
     private var cur = Chat(newId(), NEW)
     private val adapter = MsgAdapter()
+    private lateinit var speaker: Speaker
+    private var speakingMsg: Msg? = null
     private val chatAdapter = ChatListAdapter()
     private val pending = mutableListOf<JSONObject>()
     private val token = java.util.UUID.randomUUID().toString().take(8)
@@ -176,6 +178,8 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(b)
         setContentView(R.layout.activity_main)
         md = Markwon.create(this)
+        speaker = Speaker(applicationContext, prefs, ui)
+        speaker.onError = { toast(it) }
         drawer = findViewById(R.id.drawer); list = findViewById(R.id.list); input = findViewById(R.id.input)
         send = findViewById(R.id.send); imgToggle = findViewById(R.id.imgToggle); empty = findViewById(R.id.empty)
         panel = findViewById(R.id.panel); web = findViewById(R.id.web)
@@ -223,6 +227,7 @@ class MainActivity : AppCompatActivity() {
         findViewById<View>(R.id.menu).setOnClickListener { drawer.openDrawer(Gravity.START) }
         findViewById<View>(R.id.newChat).setOnClickListener { newChat() }
         findViewById<View>(R.id.drawerNew).setOnClickListener { newChat() }
+        findViewById<View>(R.id.voiceSettings).setOnClickListener { drawer.closeDrawers(); VoiceUi(this, speaker, prefs).show() }
         findViewById<View>(R.id.bridgeShow).setOnClickListener { showPanel(true) }
         findViewById<View>(R.id.panelClose).setOnClickListener { showPanel(false) }
         findViewById<View>(R.id.bridgeUrl).setOnClickListener { askBridgeUrl() }
@@ -304,6 +309,7 @@ class MainActivity : AppCompatActivity() {
         m.loading = false
         if (m.text.isBlank() && m.image == null) m.text = "⚠️ Empty response. Try again."
         finishReq()
+        if (prefs.getBoolean("tts_auto", false) && !m.text.startsWith("⚠️")) toggleSpeak(m)
     }
 
     private fun onErr(id: String, msg: String) {
@@ -337,6 +343,7 @@ class MainActivity : AppCompatActivity() {
     private fun send(text: String) {
         val t = text.trim()
         if ((t.isEmpty() && attachText == null && attachImg == null) || busy) return
+        stopSpeaking()
         val um = Msg(true, t.ifEmpty { if (attachImg != null) "What do you see in this image?" else "Please read the attached file." })
         um.fileName = if (attachImg == null) attachName else null; um.fileText = attachText; um.imgAttach = attachImg
         attachName = null; attachText = null; attachImg = null; showChip()
@@ -392,8 +399,30 @@ class MainActivity : AppCompatActivity() {
         go(ai, u.text, u); refresh()
     }
 
-    private fun newChat() { cur = Chat(newId(), NEW); follow = true; drawer.closeDrawers(); refresh() }
-    private fun openChat(c: Chat) { cur = c; follow = true; drawer.closeDrawers(); refresh() }
+    private fun newChat() { stopSpeaking(); cur = Chat(newId(), NEW); follow = true; drawer.closeDrawers(); refresh() }
+    private fun openChat(c: Chat) { stopSpeaking(); cur = c; follow = true; drawer.closeDrawers(); refresh() }
+
+    // ---------- speech ----------
+    private fun stopSpeaking() {
+        speaker.stop()
+        if (speakingMsg != null) { speakingMsg = null; adapter.notifyDataSetChanged() }
+    }
+
+    private fun toggleSpeak(m: Msg) {
+        if (speakingMsg === m) { stopSpeaking(); return }
+        val txt = speechText(shown(m.text))
+        if (txt.isBlank()) { toast("Nothing to read"); return }
+        speakingMsg = m
+        adapter.notifyDataSetChanged()
+        speaker.speak(txt) {
+            if (speakingMsg === m) { speakingMsg = null; adapter.notifyDataSetChanged() }
+        }
+    }
+
+    override fun onDestroy() {
+        speaker.release()
+        super.onDestroy()
+    }
 
     private fun deleteChat(c: Chat) {
         AlertDialog.Builder(this).setTitle("Delete chat?").setMessage(c.title)
@@ -545,6 +574,11 @@ class MainActivity : AppCompatActivity() {
             v.findViewById<View>(R.id.copy).apply {
                 visibility = if (shown(m.text).isBlank()) View.GONE else View.VISIBLE
                 setOnClickListener { copy(m.text) }
+            }
+            v.findViewById<TextView>(R.id.speak).apply {
+                visibility = if (shown(m.text).isBlank()) View.GONE else View.VISIBLE
+                text = if (speakingMsg === m) "Stop" else "Speak"
+                setOnClickListener { toggleSpeak(m) }
             }
             v.findViewById<View>(R.id.save).apply {
                 visibility = if (path != null) View.VISIBLE else View.GONE
