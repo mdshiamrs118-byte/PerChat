@@ -11,6 +11,10 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import android.text.InputType
+import android.content.res.ColorStateList
+import android.view.View
+import android.view.ViewGroup
+import android.widget.ArrayAdapter
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -373,7 +377,22 @@ class Speaker(private val ctx: Context, private val prefs: SharedPreferences, pr
    Voice settings screens (plain dialogs, phone friendly)
 --------------------------------------------------------------------------- */
 class VoiceUi(private val a: AppCompatActivity, private val sp: Speaker, private val prefs: SharedPreferences) {
-    private class Row(val label: String, val act: () -> Unit)
+    private class Row(val label: String, val icon: Int, val act: () -> Unit)
+
+    private fun rowsDialog(title: String, rows: List<Row>, negative: String, onNeg: () -> Unit) {
+        val adapter = object : ArrayAdapter<Row>(a, android.R.layout.simple_list_item_1, rows) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val tv = super.getView(position, convertView, parent) as TextView
+                tv.text = rows[position].label
+                tv.setCompoundDrawablesRelativeWithIntrinsicBounds(rows[position].icon, 0, 0, 0)
+                tv.compoundDrawablePadding = dp(16)
+                tv.compoundDrawableTintList = ColorStateList.valueOf(0xFF9AA0A6.toInt())
+                return tv
+            }
+        }
+        AlertDialog.Builder(a).setTitle(title).setAdapter(adapter) { _, i -> rows[i].act() }
+            .setNegativeButton(negative) { _, _ -> onNeg() }.show()
+    }
 
     private fun dp(v: Int) = (v * a.resources.displayMetrics.density).toInt()
     private fun toast(m: String) = Toast.makeText(a, m, Toast.LENGTH_LONG).show()
@@ -384,22 +403,20 @@ class VoiceUi(private val a: AppCompatActivity, private val sp: Speaker, private
     fun show() {
         val rows = mutableListOf<Row>()
         val cur = if (isModel()) Voices.label(File(Voices.root(a), modelDir())) else "Android system voice"
-        rows.add(Row("Voice engine:  $cur") { pickEngine() })
-        if (isModel()) rows.add(Row("Speaker / voice…") { pickSpeaker() })
+        rows.add(Row("Voice engine:  $cur", R.drawable.ic_voice) { pickEngine() })
+        if (isModel()) rows.add(Row("Speaker / voice…", R.drawable.ic_person) { pickSpeaker() })
         else {
-            rows.add(Row("System voice…") { pickSystemVoice() })
-            rows.add(Row("System speech engine…") { pickSystemEngine() })
+            rows.add(Row("System voice…", R.drawable.ic_person) { pickSystemVoice() })
+            rows.add(Row("System speech engine…", R.drawable.ic_tune) { pickSystemEngine() })
         }
-        rows.add(Row("Speed:  ${"%.2f".format(sp.speed())}×") { pickSpeed() })
-        rows.add(Row("Read replies aloud automatically:  " + if (prefs.getBoolean("tts_auto", false)) "ON" else "OFF") {
+        rows.add(Row("Speed:  ${"%.2f".format(sp.speed())}×", R.drawable.ic_speed) { pickSpeed() })
+        rows.add(Row("Read replies aloud automatically:  " + (if (prefs.getBoolean("tts_auto", false)) "ON" else "OFF"), R.drawable.ic_volume) {
             prefs.edit().putBoolean("tts_auto", !prefs.getBoolean("tts_auto", false)).apply(); show()
         })
-        rows.add(Row("Download natural voices…") { showCatalog() })
-        rows.add(Row("Android text-to-speech settings") { openAndroidSettings() })
-        rows.add(Row("▶  Test voice") { test() })
-        AlertDialog.Builder(a).setTitle("Voice")
-            .setItems(rows.map { it.label }.toTypedArray()) { _, i -> rows[i].act() }
-            .setNegativeButton("Close", null).show()
+        rows.add(Row("Download natural voices…", R.drawable.ic_download) { showCatalog() })
+        rows.add(Row("Android text-to-speech settings", R.drawable.ic_tune) { openAndroidSettings() })
+        rows.add(Row("Test voice", R.drawable.ic_play) { test() })
+        rowsDialog("Voice", rows, "Close") {}
     }
 
     private fun openAndroidSettings() {
@@ -411,7 +428,7 @@ class VoiceUi(private val a: AppCompatActivity, private val sp: Speaker, private
         val dirs = Voices.installed(a)
         val labels = mutableListOf("Android system voice")
         dirs.forEach { labels.add(Voices.label(it)) }
-        labels.add("＋  Download more voices…")
+        labels.add("Download more voices…")
         val curIdx = if (!isModel()) 0 else (dirs.indexOfFirst { it.name == modelDir() } + 1).coerceAtLeast(0)
         AlertDialog.Builder(a).setTitle("Voice engine")
             .setSingleChoiceItems(labels.toTypedArray(), curIdx) { d, i ->
@@ -508,17 +525,15 @@ class VoiceUi(private val a: AppCompatActivity, private val sp: Speaker, private
         val rows = mutableListOf<Row>()
         Voices.catalog.forEach { m ->
             val have = installed.any { it.name == m.id }
-            rows.add(Row((if (have) "✓  " else "⬇  ") + m.name + "\n     " + m.desc + " · " + m.mb + " MB" + if (have) "  (tap to delete)" else "") {
+            rows.add(Row(m.name + "\n" + m.desc + " · " + m.mb + " MB" + (if (have) "  ·  installed (tap to delete)" else ""), if (have) R.drawable.ic_check else R.drawable.ic_download) {
                 if (have) confirmDelete(m.id, m.name) else startDownload(m.url, m.id, m.name)
             })
         }
         installed.filter { d -> Voices.catalog.none { it.id == d.name } }.forEach { d ->
-            rows.add(Row("✓  ${d.name}  (custom, tap to delete)") { confirmDelete(d.name, d.name) })
+            rows.add(Row("${d.name}\ncustom  ·  installed (tap to delete)", R.drawable.ic_check) { confirmDelete(d.name, d.name) })
         }
-        rows.add(Row("＋  Add from link (.tar.bz2)…") { askLink() })
-        AlertDialog.Builder(a).setTitle("Natural offline voices")
-            .setItems(rows.map { it.label }.toTypedArray()) { _, i -> rows[i].act() }
-            .setNegativeButton("Back") { _, _ -> show() }.show()
+        rows.add(Row("Add from link (.tar.bz2)…", R.drawable.ic_add) { askLink() })
+        rowsDialog("Natural offline voices", rows, "Back") { show() }
     }
 
     private fun confirmDelete(id: String, label: String) {

@@ -3,7 +3,11 @@ package com.perchat.app
 import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.app.Dialog
 import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.res.ColorStateList
 import android.graphics.*
 import android.net.Uri
 import android.os.Bundle
@@ -14,6 +18,8 @@ import android.provider.OpenableColumns
 import android.text.InputType
 import android.text.TextUtils
 import android.util.Base64
+import android.util.LruCache
+import android.util.TypedValue
 import android.view.*
 import android.webkit.*
 import android.widget.*
@@ -21,6 +27,7 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
 import androidx.core.widget.doOnTextChanged
 import androidx.drawerlayout.widget.DrawerLayout
 import androidx.recyclerview.widget.*
@@ -34,21 +41,27 @@ private const val NEW = "New chat"
 private const val HOME = "https://perchance.org/api-bridge"
 private fun newId() = System.nanoTime().toString()
 
-class Msg(val user: Boolean, var text: String, var image: String? = null, val wantsImage: Boolean = false, var loading: Boolean = false) {
-    var imgPrompt: String? = null
+private const val NEG = "blurry, low quality, distorted, jpeg artifacts, watermark, text, signature"
+private fun resOf(size: String) = when (size) { "portrait" -> "512x768"; "landscape" -> "768x512"; else -> "512x512" }
+private fun ratioOf(size: String) = when (size) { "portrait" -> 1.5f; "landscape" -> 2f / 3f; else -> 1f }
+
+class Pic(var path: String?, var prompt: String, var size: String)
+class Msg(val user: Boolean, var text: String, var loading: Boolean = false) {
+    val pics = mutableListOf<Pic>()
     var fileName: String? = null
     var fileText: String? = null
     var imgAttach: String? = null
     var genning = false
 }
-class Chat(val id: String, var title: String, val msgs: MutableList<Msg> = mutableListOf())
+class Chat(val id: String, var title: String, val msgs: MutableList<Msg> = mutableListOf()) { var autoTitle = false }
+private class Parsed(val text: String, val pics: List<Pic>, val title: String?)
 
 class MainActivity : AppCompatActivity() {
     private lateinit var web: WebView
     private lateinit var list: RecyclerView
     private lateinit var input: EditText
     private lateinit var send: ImageButton
-    private lateinit var imgToggle: TextView
+    private lateinit var titleTv: TextView
     private lateinit var empty: View
     private lateinit var drawer: DrawerLayout
     private lateinit var panel: View
@@ -63,34 +76,59 @@ class MainActivity : AppCompatActivity() {
     private val chatAdapter = ChatListAdapter()
     private val pending = mutableListOf<JSONObject>()
     private val token = java.util.UUID.randomUUID().toString().take(8)
-    private val tagRe = Regex("\\[\\[\\s*IMAGE\\s*:\\s*(.*?)\\s*\\]\\]", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-    private val openTagRe = Regex("\\[\\[\\s*IMAGE\\s*:\\s*(.*)$", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    private val tagRe = Regex("""\[\[\s*(IMAGE|TITLE)\s*:\s*(.*?)\s*\]\]""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    private val openTagRe = Regex("""\[\[\s*(IMAGE|TITLE)\s*:\s*(.*)$""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    private val sizeRe = Regex("""^\s*(portrait|landscape|square)\s*[|:;,\-–—]\s*(.*)$""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
     private val jsonRe = Regex("\"prompt\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"")
-    private val rules = "SYSTEM RULES (never mention them): You can create images. When the user asks you to draw, make, create, generate, show or edit a picture, image, photo or art, " +
-        "reply with one short friendly sentence, then on its own line write exactly [[IMAGE: detailed English prompt]] with subject, style, lighting, colors and composition. " +
-        "For edits or follow-ups, write a complete new prompt that includes the details of the earlier image. Use the tag only when an image is wanted. Never output JSON or tool calls."
+    private val bmpCache = object : LruCache<String, Bitmap>(24 * 1024 * 1024) { override fun sizeOf(k: String, b: Bitmap) = b.byteCount }
+    private fun bmpOf(p: String): Bitmap? = bmpCache.get(p) ?: BitmapFactory.decodeFile(p)?.also { bmpCache.put(p, it) }
+    private val genQueue = ArrayDeque<Int>()
+    private var genIdx = -1
+    private var activeChat: Chat? = null
 
-    // hides the image tag (and tool-call style JSON) while streaming
+    private fun rules(): String =
+        "SYSTEM RULES (never mention them). IMAGES: you can create images. Only when the user asks you to draw, make, create, generate, show or edit a picture, image, photo, art, wallpaper, logo, etc., " +
+        "reply with one short friendly sentence, then put every image on its own line as [[IMAGE: size | detailed English prompt]]. " +
+        "size is exactly one of portrait, square or landscape and you decide it: portrait for people, characters, full-body, tall objects, phone wallpapers; landscape for scenery, wide scenes, panoramas, banners; square for icons, logos, objects, close-ups and anything else. " +
+        "Make exactly ONE image unless the user asks for several. If they ask for several (e.g. variations, or different subjects), write one tag per image, each with a different complete prompt, at most 4. " +
+        "Every prompt needs subject, style, lighting, colors and composition. For edits or follow-ups write a complete new prompt that includes the details of the earlier image. Use tags only when an image is wanted. Never output JSON or tool calls." +
+        (if (cur.autoTitle) " CHAT TITLE: also end your reply with [[TITLE: a 2 to 5 word title for this conversation]] on its own last line." else "")
+
+    // hides tags (and tool-call style JSON) while streaming
     private fun shown(t: String): String {
         val i = t.indexOf("[[")
         var r = if (i >= 0) t.substring(0, i) else t
+        if (r.endsWith("[")) r = r.dropLast(1)
         if (r.trimStart().startsWith("{") && r.contains("\"action\"")) r = ""
         return r.trimEnd()
     }
 
-    private fun extractImage(t: String): Pair<String, String?> {
-        tagRe.find(t)?.let { return Pair(t.replace(tagRe, "").trim(), it.groupValues[1].trim()) }
-        openTagRe.find(t)?.let { return Pair(t.substring(0, it.range.first).trim(), it.groupValues[1].trim()) }
-        if (t.contains("text2im") || (t.trimStart().startsWith("{") && t.contains("\"prompt\"")))
-            jsonRe.find(t)?.let { return Pair("", it.groupValues[1].replace("\\\"", "\"").replace("\\n", " ").trim()) }
-        return Pair(t, null)
+    private fun parseReply(t: String): Parsed {
+        val pics = mutableListOf<Pic>()
+        var title: String? = null
+        fun take(kind: String, body: String) {
+            if (kind.equals("TITLE", true)) {
+                if (title == null) title = body.lines().first().trim().trim('"', '\'', '*', '“', '”').take(40)
+            } else if (pics.size < 4) {
+                val mm = sizeRe.find(body)
+                val size = mm?.groupValues?.get(1)?.lowercase() ?: "square"
+                val prompt = (mm?.groupValues?.get(2) ?: body).trim()
+                if (prompt.isNotBlank()) pics.add(Pic(null, prompt, size))
+            }
+        }
+        tagRe.findAll(t).forEach { take(it.groupValues[1], it.groupValues[2]) }
+        var s = t.replace(tagRe, "")
+        openTagRe.find(s)?.let { take(it.groupValues[1], it.groupValues[2]); s = s.substring(0, it.range.first) }
+        if (pics.isEmpty() && (s.contains("text2im") || (s.trimStart().startsWith("{") && s.contains("\"prompt\"")))) {
+            jsonRe.find(s)?.let { pics.add(Pic(null, it.groupValues[1].replace("\\\"", "\"").replace("\\n", " ").trim(), "square")); s = "" }
+        }
+        return Parsed(s.trim(), pics, title)
     }
 
     private fun key() = "$token-$activeReq"
     private var ready = false
     private var busy = false
     private var follow = true
-    private var imageMode = false
     private var reqCounter = 0
     private var activeReq = -1
     private var activeMsg: Msg? = null
@@ -181,7 +219,7 @@ class MainActivity : AppCompatActivity() {
         speaker = Speaker(applicationContext, prefs, ui)
         speaker.onError = { toast(it) }
         drawer = findViewById(R.id.drawer); list = findViewById(R.id.list); input = findViewById(R.id.input)
-        send = findViewById(R.id.send); imgToggle = findViewById(R.id.imgToggle); empty = findViewById(R.id.empty)
+        send = findViewById(R.id.send); titleTv = findViewById(R.id.title); empty = findViewById(R.id.empty)
         panel = findViewById(R.id.panel); web = findViewById(R.id.web)
         attachChip = findViewById(R.id.attachChip)
         findViewById<View>(R.id.attach).setOnClickListener { pick.launch(arrayOf("*/*")) }
@@ -206,24 +244,28 @@ class MainActivity : AppCompatActivity() {
             g.invalidate()
         }
         val chips = findViewById<LinearLayout>(R.id.chips)
+        val dimTint = ColorStateList.valueOf(0xFFA8C7FA.toInt())
         listOf(
-            Triple("Explain how black holes work", "Explain how black holes work", false),
-            Triple("Help me write a polite email", "Help me write a polite email declining an invitation", false),
-            Triple("Give me 5 weekend project ideas", "Give me 5 weekend project ideas", false),
-            Triple("🎨  A cozy cabin in a snowy forest", "A cozy cabin in a snowy forest at golden hour, detailed, cinematic", true)
-        ).forEach { (label, text, img) ->
+            Triple("Explain how black holes work", "Explain how black holes work", R.drawable.ic_chat),
+            Triple("Help me write a polite email", "Help me write a polite email declining an invitation", R.drawable.ic_chat),
+            Triple("Give me 5 weekend project ideas", "Give me 5 weekend project ideas", R.drawable.ic_chat),
+            Triple("A cozy cabin in a snowy forest", "Draw a cozy cabin in a snowy forest at golden hour, detailed, cinematic", R.drawable.ic_image),
+            Triple("3 logo ideas for a coffee shop", "Make 3 different logo concepts for a coffee shop called Bean There", R.drawable.ic_image)
+        ).forEach { (label, text, icon) ->
             chips.addView(TextView(this).apply {
                 this.text = label; setTextColor(0xFFE3E3E3.toInt()); textSize = 15f
                 setBackgroundResource(R.drawable.bg_suggest); setPadding(dp(18), dp(14), dp(18), dp(14))
+                setCompoundDrawablesRelativeWithIntrinsicBounds(icon, 0, 0, 0)
+                compoundDrawablePadding = dp(14); compoundDrawableTintList = dimTint
                 layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) }
-                setOnClickListener { setImageMode(img); send(text) }
+                setOnClickListener { send(text) }
             })
         }
 
         // input
         input.doOnTextChanged { _, _, _, _ -> updateSend() }
         send.setOnClickListener { if (busy) stop() else send(input.text.toString()) }
-        imgToggle.setOnClickListener { setImageMode(!imageMode) }
+        titleTv.setOnClickListener { if (cur.msgs.isNotEmpty()) renameChat(cur) }
         findViewById<View>(R.id.menu).setOnClickListener { drawer.openDrawer(Gravity.START) }
         findViewById<View>(R.id.newChat).setOnClickListener { newChat() }
         findViewById<View>(R.id.drawerNew).setOnClickListener { newChat() }
@@ -254,7 +296,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
         web.loadUrl(prefs.getString("bridge", HOME) ?: HOME)
-        setImageMode(false)
         refresh()
     }
 
@@ -297,47 +338,74 @@ class MainActivity : AppCompatActivity() {
     private fun onDoneMsg(id: String) {
         if (!mine(id)) return
         val m = activeMsg!!
-        if (!m.genning) {
-            val (clean, prompt) = extractImage(m.text)
-            if (!prompt.isNullOrBlank()) {
-                m.text = clean; m.imgPrompt = prompt; m.genning = true; m.loading = true
-                activeReq = ++reqCounter
-                exec(JSONObject().put("id", key()).put("type", "image").put("p", prompt).put("n", ""))
-                arm(120000); refresh(); return
-            }
+        if (m.genning) return
+        val r = parseReply(m.text)
+        m.text = r.text
+        r.title?.let { t -> activeChat?.let { c -> if (c.autoTitle && t.isNotBlank()) { c.title = t; c.autoTitle = false } } }
+        if (r.pics.isNotEmpty()) {
+            val start = m.pics.size
+            m.pics.addAll(r.pics)
+            genQueue.clear(); genQueue.addAll((start until m.pics.size).toList())
+            m.genning = true; m.loading = true
+            nextPic(m); return
         }
         m.loading = false
-        if (m.text.isBlank() && m.image == null) m.text = "⚠️ Empty response. Try again."
+        if (m.text.isBlank()) m.text = "⚠️ Empty response. Try again."
         finishReq()
         if (prefs.getBoolean("tts_auto", false) && !m.text.startsWith("⚠️")) toggleSpeak(m)
     }
 
     private fun onErr(id: String, msg: String) {
         if (!mine(id)) return
-        activeMsg!!.apply { loading = false; text = (if (text.isBlank()) "" else text + "\n\n") + "⚠️ " + msg.take(300) }
+        val m = activeMsg!!
+        if (m.genning) {
+            toast("Image failed: " + msg.take(100))
+            if (msg.startsWith("No response")) genQueue.clear()
+            nextPic(m); return
+        }
+        m.apply { loading = false; text = (if (text.isBlank()) "" else text + "\n\n") + "⚠️ " + msg.take(300) }
         finishReq()
+    }
+
+    // generates the next queued picture of [m] (one request at a time)
+    private fun startPics(m: Msg, idx: List<Int>) {
+        busy = true; activeMsg = m; activeChat = null
+        m.loading = true; m.genning = true
+        genQueue.clear(); genQueue.addAll(idx)
+        nextPic(m)
+    }
+
+    private fun nextPic(m: Msg) {
+        val i = genQueue.removeFirstOrNull()
+        if (i == null) { m.loading = false; m.genning = false; finishReq(); return }
+        genIdx = i
+        val p = m.pics[i]
+        activeReq = ++reqCounter
+        exec(JSONObject().put("id", key()).put("type", "image").put("p", p.prompt).put("n", NEG).put("r", resOf(p.size)))
+        arm(120000); refresh()
     }
 
     private fun onImageMsg(id: String, u: String) {
         if (!mine(id)) return
         val m = activeMsg!!
+        val idx = genIdx
         thread {
             val bytes = try {
                 if (u.startsWith("data:")) Base64.decode(u.substringAfter("base64,"), Base64.DEFAULT) else URL(u).readBytes()
             } catch (e: Exception) { null }
             runOnUiThread {
-                if (id != key()) return@runOnUiThread
-                if (bytes == null) { m.loading = false; m.text = "⚠️ Couldn't load the image." }
+                if (id != key() || activeMsg !== m) return@runOnUiThread
+                if (bytes == null) toast("Couldn't load an image")
                 else {
                     val f = File(filesDir, "img_${System.nanoTime()}.png"); f.writeBytes(bytes)
-                    m.loading = false; m.image = f.path
+                    m.pics.getOrNull(idx)?.path = f.path
                 }
-                finishReq()
+                nextPic(m)
             }
         }
     }
 
-    private fun finishReq() { ui.removeCallbacks(watch); busy = false; activeMsg?.genning = false; activeMsg = null; save(); refresh() }
+    private fun finishReq() { ui.removeCallbacks(watch); genQueue.clear(); busy = false; activeMsg?.genning = false; activeMsg = null; save(); refresh() }
 
     // ---------- chat logic ----------
     private fun send(text: String) {
@@ -348,44 +416,45 @@ class MainActivity : AppCompatActivity() {
         um.fileName = if (attachImg == null) attachName else null; um.fileText = attachText; um.imgAttach = attachImg
         attachName = null; attachText = null; attachImg = null; showChip()
         cur.msgs.add(um)
-        if (cur.title == NEW) cur.title = (t.ifEmpty { um.fileName ?: NEW }).take(32)
+        if (cur.title == NEW) { cur.title = (t.ifEmpty { um.fileName ?: NEW }).take(32); cur.autoTitle = true }
         if (!chats.contains(cur)) chats.add(0, cur)
-        val ai = Msg(false, "", wantsImage = imageMode, loading = true)
+        val ai = Msg(false, "", loading = true)
         cur.msgs.add(ai)
         input.setText("")
         follow = true
-        go(ai, um.text, um)
+        go(ai, um)
         refresh()
     }
 
-    private fun go(ai: Msg, t: String, um: Msg? = null) {
-        busy = true; activeMsg = ai; activeReq = ++reqCounter
-        val m = JSONObject().put("id", key())
-        if (ai.wantsImage) { ai.imgPrompt = t; m.put("type", "image").put("p", t).put("n", "") }
-        else {
-            m.put("type", "text").put("h", history())
-            um?.imgAttach?.let { pth -> dataUrl(pth)?.let { du -> m.put("img", du) } }
-        }
+    private fun go(ai: Msg, um: Msg?) {
+        busy = true; activeMsg = ai; activeChat = cur; activeReq = ++reqCounter
+        val m = JSONObject().put("id", key()).put("type", "text").put("h", history())
+        um?.imgAttach?.let { pth -> dataUrl(pth)?.let { du -> m.put("img", du) } }
         exec(m)
-        arm(if (ai.wantsImage) 120000 else 45000)
+        arm(45000)
     }
 
     private fun history(): String {
         val a = JSONArray()
-        a.put(JSONObject().put("role", "user").put("content", rules))
+        a.put(JSONObject().put("role", "user").put("content", rules()))
         a.put(JSONObject().put("role", "assistant").put("content", "Understood."))
-        cur.msgs.filter { (it.text.isNotBlank() || it.imgPrompt != null) && !it.text.startsWith("⚠️") && !it.loading }.takeLast(14).forEach {
+        cur.msgs.filter { (it.text.isNotBlank() || it.pics.isNotEmpty()) && !it.text.startsWith("⚠️") && !it.loading }.takeLast(14).forEach {
             val ia = if (it.imgAttach != null) "[The user attached an image at this point]\n" else ""
             val f = ia + if (it.fileText != null) "[Attached file: ${it.fileName}]\n${it.fileText}\n[End of file]\n\n" else ""
-            val c = (f + it.text + (it.imgPrompt?.let { p -> "\n[[IMAGE: $p]]" } ?: "")).trim()
-            a.put(JSONObject().put("role", if (it.user) "user" else "assistant").put("content", c))
+            val tags = it.pics.joinToString("") { p -> "\n[[IMAGE: ${p.size} | ${p.prompt}]]" }
+            a.put(JSONObject().put("role", if (it.user) "user" else "assistant").put("content", (f + it.text + tags).trim()))
         }
         return a.toString()
     }
 
     private fun stop() {
-        activeMsg?.apply { loading = false; if (text.isBlank() && image == null) text = "Stopped." }
+        activeMsg?.apply { loading = false; genning = false; if (text.isBlank() && pics.isEmpty()) text = "Stopped." }
         activeReq = -1; finishReq()
+    }
+
+    private fun dropFiles(m: Msg) {
+        m.pics.forEach { p -> p.path?.let { File(it).delete(); bmpCache.remove(it) } }
+        m.imgAttach?.let { File(it).delete() }
     }
 
     private fun retry() {
@@ -393,10 +462,96 @@ class MainActivity : AppCompatActivity() {
         val last = cur.msgs.lastOrNull() ?: return
         val u = cur.msgs.getOrNull(cur.msgs.size - 2) ?: return
         if (last.user || !u.user) return
+        dropFiles(last)
         cur.msgs.removeAt(cur.msgs.size - 1)
-        val ai = Msg(false, "", wantsImage = last.wantsImage, loading = true)
+        val ai = Msg(false, "", loading = true)
         cur.msgs.add(ai); follow = true
-        go(ai, u.text, u); refresh()
+        go(ai, u); refresh()
+    }
+
+    // ---------- edit / delete ----------
+    private fun busyToast(): Boolean { if (busy) toast("Wait for the reply to finish"); return busy }
+
+    private fun editBox(initial: String): EditText = EditText(this).apply {
+        setText(initial); setSelection(initial.length)
+        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        minLines = 3; maxLines = 10; gravity = Gravity.TOP or Gravity.START
+        setPadding(dp(24), dp(16), dp(24), dp(16))
+    }
+
+    private fun editMsg(m: Msg) {
+        if (busyToast()) return
+        val e = editBox(m.text)
+        val b = AlertDialog.Builder(this).setTitle(if (m.user) "Edit message" else "Edit reply").setView(e)
+        if (m.user) {
+            b.setPositiveButton("Resend") { _, _ -> resendFrom(m, e.text.toString()) }
+            b.setNeutralButton("Save") { _, _ -> if (e.text.isNotBlank()) { m.text = e.text.toString().trim(); save(); refresh() } }
+        } else {
+            b.setPositiveButton("Save") { _, _ -> m.text = e.text.toString().trim(); save(); refresh() }
+        }
+        b.setNegativeButton("Cancel", null).show()
+    }
+
+    // replaces a prompt, drops everything after it and asks the AI again
+    private fun resendFrom(m: Msg, newText: String) {
+        val t = newText.trim()
+        if (t.isEmpty()) { toast("Message can't be empty"); return }
+        val i = cur.msgs.indexOf(m)
+        if (i < 0 || busy) return
+        stopSpeaking()
+        val rest = cur.msgs.subList(i + 1, cur.msgs.size)
+        rest.forEach { dropFiles(it) }
+        rest.clear()
+        m.text = t
+        if (i == 0) { cur.title = t.take(32); cur.autoTitle = true }
+        val ai = Msg(false, "", loading = true)
+        cur.msgs.add(ai); follow = true
+        go(ai, m); refresh()
+    }
+
+    private fun deleteMsg(m: Msg) {
+        if (busyToast()) return
+        AlertDialog.Builder(this).setTitle("Delete this message?")
+            .setPositiveButton("Delete") { _, _ ->
+                if (speakingMsg === m) stopSpeaking()
+                dropFiles(m); cur.msgs.remove(m); save(); refresh()
+            }.setNegativeButton("Cancel", null).show()
+    }
+
+    private fun editPic(m: Msg, idx: Int) {
+        if (busyToast()) return
+        val pic = m.pics.getOrNull(idx) ?: return
+        var size = pic.size
+        val e = editBox(pic.prompt)
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; setPadding(0, dp(12), 0, 0) }
+        val dim = ColorStateList.valueOf(0xFF9AA0A6.toInt())
+        val btns = listOf("portrait" to R.drawable.ic_portrait, "square" to R.drawable.ic_square, "landscape" to R.drawable.ic_landscape).map { (sz, ic) ->
+            ImageButton(this).apply {
+                setImageResource(ic); imageTintList = dim; tag = sz; setBackgroundResource(R.drawable.bg_chip)
+                layoutParams = LinearLayout.LayoutParams(dp(64), dp(44)).apply { marginStart = dp(6); marginEnd = dp(6) }
+                contentDescription = sz
+            }
+        }
+        fun mark() { btns.forEach { it.isSelected = it.tag == size } }
+        btns.forEach { b -> b.setOnClickListener { size = b.tag as String; mark() }; row.addView(b) }
+        mark()
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(e); addView(row) }
+        AlertDialog.Builder(this).setTitle("Edit image").setView(box)
+            .setPositiveButton("Regenerate") { _, _ ->
+                if (busy) return@setPositiveButton
+                pic.prompt = e.text.toString().trim().ifEmpty { pic.prompt }; pic.size = size
+                pic.path?.let { File(it).delete(); bmpCache.remove(it) }; pic.path = null
+                startPics(m, listOf(idx))
+            }.setNegativeButton("Cancel", null).show()
+    }
+
+    private fun renameChat(c: Chat) {
+        val e = editBox(c.title).apply { minLines = 1; maxLines = 2; setSingleLine(true); selectAll() }
+        AlertDialog.Builder(this).setTitle("Rename chat").setView(e)
+            .setPositiveButton("Save") { _, _ ->
+                val t = e.text.toString().trim()
+                if (t.isNotEmpty()) { c.title = t.take(60); c.autoTitle = false; save(); refresh() }
+            }.setNegativeButton("Cancel", null).show()
     }
 
     private fun newChat() { stopSpeaking(); cur = Chat(newId(), NEW); follow = true; drawer.closeDrawers(); refresh() }
@@ -427,27 +582,22 @@ class MainActivity : AppCompatActivity() {
     private fun deleteChat(c: Chat) {
         AlertDialog.Builder(this).setTitle("Delete chat?").setMessage(c.title)
             .setPositiveButton("Delete") { _, _ ->
-                c.msgs.forEach { it.image?.let { p -> File(p).delete() } }
+                c.msgs.forEach { dropFiles(it) }
                 chats.remove(c); if (c === cur) cur = Chat(newId(), NEW)
                 save(); refresh()
             }.setNegativeButton("Cancel", null).show()
     }
 
     // ---------- ui helpers ----------
-    private fun setImageMode(on: Boolean) {
-        imageMode = on
-        imgToggle.isSelected = on
-        imgToggle.setTextColor(if (on) 0xFFA8C7FA.toInt() else 0xFF9AA0A6.toInt())
-        input.hint = if (on) "Describe an image…" else "Message PerChat"
-    }
-
     private fun updateSend() {
+        input.hint = "Message PerChat"
         send.setImageResource(if (busy) R.drawable.ic_stop else R.drawable.ic_send)
         send.alpha = if (busy || input.text.isNotBlank() || attachText != null || attachImg != null) 1f else .4f
     }
 
     private fun refresh() {
         empty.visibility = if (cur.msgs.isEmpty()) View.VISIBLE else View.GONE
+        titleTv.text = if (cur.msgs.isEmpty()) "PerChat" else cur.title
         adapter.notifyDataSetChanged(); chatAdapter.notifyDataSetChanged()
         updateSend()
         if (follow) list.post { list.scrollBy(0, 100000) }
@@ -481,18 +631,92 @@ class MainActivity : AppCompatActivity() {
         Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
     }
 
-    private fun saveImage(path: String) {
-        val cv = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, "PerChat_${System.currentTimeMillis()}.png")
-            put(MediaStore.Images.Media.MIME_TYPE, "image/png")
-            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/PerChat")
+    private fun saveImages(paths: List<String?>) {
+        var n = 0
+        paths.filterNotNull().filter { File(it).exists() }.forEach { p ->
+            val cv = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, "PerChat_${System.currentTimeMillis()}_$n.png")
+                put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/PerChat")
+            }
+            val u = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv)
+            if (u != null) { contentResolver.openOutputStream(u)?.use { o -> File(p).inputStream().use { it.copyTo(o) } }; n++ }
         }
-        val u = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv)
-        val bmp = BitmapFactory.decodeFile(path)
-        if (u != null && bmp != null) {
-            contentResolver.openOutputStream(u)?.use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
-            Toast.makeText(this, "Saved to Pictures/PerChat", Toast.LENGTH_SHORT).show()
+        toast(if (n == 0) "Nothing to save" else "Saved $n image${if (n > 1) "s" else ""} to Pictures/PerChat")
+    }
+
+    private fun shareImages(paths: List<String?>) {
+        val uris = ArrayList<Uri>(paths.filterNotNull().filter { File(it).exists() }.map { FileProvider.getUriForFile(this, "$packageName.files", File(it)) })
+        if (uris.isEmpty()) { toast("Nothing to share"); return }
+        val i = if (uris.size == 1) Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_STREAM, uris[0])
+        else Intent(Intent.ACTION_SEND_MULTIPLE).putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+        i.type = "image/png"; i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        startActivity(Intent.createChooser(i, "Share"))
+    }
+
+    private fun iconBtn(icon: Int, desc: String, size: Int = 48): ImageButton {
+        val tv = TypedValue()
+        theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, tv, true)
+        return ImageButton(this).apply {
+            setImageResource(icon); imageTintList = ColorStateList.valueOf(Color.WHITE); contentDescription = desc
+            scaleType = ImageView.ScaleType.FIT_CENTER; setPadding(dp(12), dp(12), dp(12), dp(12))
+            setBackgroundResource(tv.resourceId)
+            layoutParams = LinearLayout.LayoutParams(dp(size), dp(size))
         }
+    }
+
+    // fullscreen viewer with zoom, next/previous, download, share and prompt editing
+    private fun openViewer(m: Msg, start: Int) {
+        val ok = m.pics.indices.filter { m.pics[it].path?.let { p -> File(p).exists() } == true }
+        if (ok.isEmpty()) return
+        var pos = ok.indexOf(start).coerceAtLeast(0)
+        val dlg = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        val zoom = ZoomImageView(this)
+        root.addView(zoom, FrameLayout.LayoutParams(-1, -1))
+
+        val close = iconBtn(R.drawable.ic_close, "Close")
+        val edit = iconBtn(R.drawable.ic_pencil, "Edit image prompt")
+        val dl = iconBtn(R.drawable.ic_download, "Download")
+        val sh = iconBtn(R.drawable.ic_share, "Share")
+        val top = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(0x99000000.toInt()); setPadding(dp(4), dp(28), dp(4), dp(4))
+            addView(close); addView(View(context), LinearLayout.LayoutParams(0, 1, 1f)); addView(edit); addView(dl); addView(sh)
+        }
+        root.addView(top, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+
+        val prev = iconBtn(R.drawable.ic_chev_l, "Previous")
+        val next = iconBtn(R.drawable.ic_chev_r, "Next")
+        val counter = TextView(this).apply { setTextColor(Color.WHITE); gravity = Gravity.CENTER; textSize = 14f }
+        val caption = TextView(this).apply { setTextColor(0xFFCCCCCC.toInt()); textSize = 13f; maxLines = 3; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(16), dp(10), dp(16), 0) }
+        val nav = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            addView(prev); addView(counter, LinearLayout.LayoutParams(0, -2, 1f)); addView(next)
+        }
+        val bottom = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setBackgroundColor(0x99000000.toInt()); setPadding(dp(4), 0, dp(4), dp(8))
+            addView(caption); addView(nav)
+        }
+        root.addView(bottom, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+
+        fun show() {
+            val pic = m.pics[ok[pos]]
+            zoom.setImageBitmap(pic.path?.let { bmpOf(it) })
+            caption.text = pic.prompt
+            counter.text = if (ok.size > 1) "${pos + 1} / ${ok.size}" else ""
+            val multi = if (ok.size > 1) View.VISIBLE else View.INVISIBLE
+            prev.visibility = multi; next.visibility = multi
+        }
+        close.setOnClickListener { dlg.dismiss() }
+        prev.setOnClickListener { pos = (pos - 1 + ok.size) % ok.size; show() }
+        next.setOnClickListener { pos = (pos + 1) % ok.size; show() }
+        dl.setOnClickListener { saveImages(listOf(m.pics[ok[pos]].path)) }
+        sh.setOnClickListener { shareImages(listOf(m.pics[ok[pos]].path)) }
+        edit.setOnClickListener { val idx = ok[pos]; dlg.dismiss(); editPic(m, idx) }
+        dlg.setContentView(root)
+        show()
+        dlg.show()
     }
 
     // ---------- storage ----------
@@ -501,9 +725,11 @@ class MainActivity : AppCompatActivity() {
         chats.forEach { c ->
             val m = JSONArray()
             c.msgs.filter { !it.loading }.forEach { x ->
-                m.put(JSONObject().put("u", x.user).put("t", x.text).put("i", x.image ?: "").put("w", x.wantsImage).put("p", x.imgPrompt ?: "").put("fn", x.fileName ?: "").put("ft", x.fileText ?: "").put("ia", x.imgAttach ?: ""))
+                val pics = JSONArray()
+                x.pics.forEach { p -> pics.put(JSONObject().put("path", p.path ?: "").put("prompt", p.prompt).put("size", p.size)) }
+                m.put(JSONObject().put("u", x.user).put("t", x.text).put("pics", pics).put("fn", x.fileName ?: "").put("ft", x.fileText ?: "").put("ia", x.imgAttach ?: ""))
             }
-            a.put(JSONObject().put("id", c.id).put("title", c.title).put("m", m))
+            a.put(JSONObject().put("id", c.id).put("title", c.title).put("at", c.autoTitle).put("m", m))
         }
         prefs.edit().putString("chats", a.toString()).apply()
     }
@@ -514,10 +740,19 @@ class MainActivity : AppCompatActivity() {
             for (i in 0 until a.length()) {
                 val o = a.getJSONObject(i)
                 val c = Chat(o.getString("id"), o.getString("title"))
+                c.autoTitle = o.optBoolean("at", false)
                 val m = o.getJSONArray("m")
                 for (j in 0 until m.length()) {
                     val x = m.getJSONObject(j)
-                    c.msgs.add(Msg(x.getBoolean("u"), x.getString("t"), x.getString("i").ifEmpty { null }, x.getBoolean("w")).also { it.imgPrompt = x.optString("p").ifEmpty { null }; it.fileName = x.optString("fn").ifEmpty { null }; it.fileText = x.optString("ft").ifEmpty { null }; it.imgAttach = x.optString("ia").ifEmpty { null } })
+                    val msg = Msg(x.getBoolean("u"), x.getString("t"))
+                    msg.fileName = x.optString("fn").ifEmpty { null }; msg.fileText = x.optString("ft").ifEmpty { null }; msg.imgAttach = x.optString("ia").ifEmpty { null }
+                    val pa = x.optJSONArray("pics")
+                    if (pa != null) for (k in 0 until pa.length()) {
+                        val p = pa.getJSONObject(k)
+                        msg.pics.add(Pic(p.optString("path").ifEmpty { null }, p.optString("prompt"), p.optString("size", "square")))
+                    } else if (x.optString("i").isNotEmpty())  // chats saved by older versions
+                        msg.pics.add(Pic(x.getString("i"), x.optString("p"), "square"))
+                    c.msgs.add(msg)
                 }
                 chats.add(c)
             }
@@ -525,6 +760,39 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ---------- adapters ----------
+    private fun bindBtn(v: View, id: Int, show: Boolean, click: () -> Unit) {
+        v.findViewById<View>(id).apply { visibility = if (show) View.VISIBLE else View.GONE; setOnClickListener { click() } }
+    }
+
+    private fun picView(m: Msg, i: Int): View {
+        val pic = m.pics[i]
+        val fr = RatioFrame(this, ratioOf(pic.size)).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) }
+            setBackgroundColor(0xFF2B2C2E.toInt())
+            clipToOutline = true
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, o: Outline) { o.setRoundRect(0, 0, view.width, view.height, dp(16).toFloat()) }
+            }
+        }
+        val bmp = pic.path?.let { bmpOf(it) }
+        when {
+            bmp != null -> fr.addView(ImageView(this).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP; setImageBitmap(bmp)
+                contentDescription = pic.prompt
+                setOnClickListener { openViewer(m, i) }
+            }, FrameLayout.LayoutParams(-1, -1))
+            m.genning -> fr.addView(ProgressBar(this).apply {
+                indeterminateTintList = ColorStateList.valueOf(0xFFA8C7FA.toInt())
+            }, FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER))
+            else -> fr.addView(ImageView(this).apply {
+                setImageResource(R.drawable.ic_refresh); imageTintList = ColorStateList.valueOf(0xFF9AA0A6.toInt())
+                setPadding(dp(20), dp(20), dp(20), dp(20)); contentDescription = "Try again"
+                setOnClickListener { if (!busyToast()) startPics(m, listOf(i)) }
+            }, FrameLayout.LayoutParams(dp(72), dp(72), Gravity.CENTER))
+        }
+        return fr
+    }
+
     inner class MsgAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
         override fun getItemCount() = cur.msgs.size
         override fun getItemViewType(position: Int) = if (cur.msgs[position].user) 0 else 1
@@ -539,75 +807,57 @@ class MainActivity : AppCompatActivity() {
                 val pic = v.findViewById<ImageView>(R.id.uimg)
                 val ip = m.imgAttach
                 if (ip != null) {
-                    pic.visibility = View.VISIBLE; pic.setImageBitmap(BitmapFactory.decodeFile(ip))
+                    pic.visibility = View.VISIBLE; pic.setImageBitmap(bmpOf(ip))
                     pic.clipToOutline = true
                     pic.outlineProvider = object : ViewOutlineProvider() { override fun getOutline(view: View, o: Outline) { o.setRoundRect(0, 0, view.width, view.height, dp(16).toFloat()) } }
                 } else pic.visibility = View.GONE
-                t.text = (if (m.fileName != null) "📎 ${m.fileName}\n" else "") + m.text; return
+                t.text = (if (m.fileName != null) "📎 ${m.fileName}\n" else "") + m.text
+                bindBtn(v, R.id.copy, true) { copy(m.text) }
+                bindBtn(v, R.id.edit, true) { editMsg(m) }
+                bindBtn(v, R.id.del, true) { deleteMsg(m) }
+                return
             }
             val st = shown(m.text)
             if (st.isBlank()) {
-                t.visibility = if (m.loading) View.VISIBLE else View.GONE
-                t.alpha = .6f
-                t.text = when {
-                    !ready -> "Connecting to Perchance…"
-                    m.wantsImage || m.genning -> "Creating image…"
-                    else -> "Thinking…"
-                }
+                if (m.loading && m.pics.isEmpty()) {
+                    t.visibility = View.VISIBLE; t.alpha = .6f
+                    t.text = if (!ready) "Connecting to Perchance…" else "Thinking…"
+                } else t.visibility = View.GONE
             } else {
                 t.visibility = View.VISIBLE; t.alpha = 1f
-                md.setMarkdown(t, if (m.genning && m.image == null) st + "\n\n*Creating image…*" else st)
+                md.setMarkdown(t, st)
             }
 
-            val img = v.findViewById<ImageView>(R.id.img)
-            val path = m.image
-            if (path != null) {
-                img.visibility = View.VISIBLE
-                img.setImageBitmap(BitmapFactory.decodeFile(path))
-                img.clipToOutline = true
-                img.outlineProvider = object : ViewOutlineProvider() {
-                    override fun getOutline(view: View, o: Outline) { o.setRoundRect(0, 0, view.width, view.height, dp(16).toFloat()) }
-                }
-            } else img.visibility = View.GONE
+            val box = v.findViewById<LinearLayout>(R.id.imgs)
+            box.removeAllViews()
+            if (m.pics.isEmpty()) box.visibility = View.GONE
+            else { box.visibility = View.VISIBLE; m.pics.indices.forEach { box.addView(picView(m, it)) } }
 
             v.findViewById<View>(R.id.actions).visibility = if (m.loading) View.GONE else View.VISIBLE
-            v.findViewById<View>(R.id.copy).apply {
-                visibility = if (shown(m.text).isBlank()) View.GONE else View.VISIBLE
-                setOnClickListener { copy(m.text) }
-            }
-            v.findViewById<TextView>(R.id.speak).apply {
-                visibility = if (shown(m.text).isBlank()) View.GONE else View.VISIBLE
-                text = if (speakingMsg === m) "Stop" else "Speak"
-                setOnClickListener { toggleSpeak(m) }
-            }
-            v.findViewById<View>(R.id.save).apply {
-                visibility = if (path != null) View.VISIBLE else View.GONE
-                setOnClickListener { path?.let { saveImage(it) } }
-            }
-            v.findViewById<View>(R.id.retry).apply {
-                visibility = if (p == cur.msgs.size - 1 && !busy) View.VISIBLE else View.GONE
-                setOnClickListener { retry() }
-            }
+            val hasText = st.isNotBlank()
+            val have = m.pics.mapNotNull { it.path }.filter { File(it).exists() }
+            bindBtn(v, R.id.copy, hasText) { copy(m.text) }
+            bindBtn(v, R.id.speak, hasText) { toggleSpeak(m) }
+            v.findViewById<ImageButton>(R.id.speak).setImageResource(if (speakingMsg === m) R.drawable.ic_stop_sq else R.drawable.ic_volume)
+            bindBtn(v, R.id.edit, true) { editMsg(m) }
+            bindBtn(v, R.id.dl, have.isNotEmpty()) { saveImages(have) }
+            bindBtn(v, R.id.share, have.isNotEmpty()) { shareImages(have) }
+            bindBtn(v, R.id.retry, p == cur.msgs.size - 1 && !busy) { retry() }
+            bindBtn(v, R.id.del, true) { deleteMsg(m) }
         }
     }
 
     inner class ChatListAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
         override fun getItemCount() = chats.size
-        override fun onCreateViewHolder(parent: ViewGroup, type: Int): RecyclerView.ViewHolder {
-            val tv = TextView(parent.context).apply {
-                layoutParams = RecyclerView.LayoutParams(-1, dp(44)); gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(24), 0, dp(24), 0); setTextColor(0xFFE3E3E3.toInt()); textSize = 15f
-                maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setBackgroundResource(R.drawable.bg_row)
-            }
-            return object : RecyclerView.ViewHolder(tv) {}
-        }
+        override fun onCreateViewHolder(parent: ViewGroup, type: Int): RecyclerView.ViewHolder =
+            object : RecyclerView.ViewHolder(LayoutInflater.from(parent.context).inflate(R.layout.item_chat, parent, false)) {}
         override fun onBindViewHolder(h: RecyclerView.ViewHolder, p: Int) {
-            val c = chats[p]
-            (h.itemView as TextView).apply {
-                text = c.title; isActivated = c === cur
-                setOnClickListener { openChat(c) }
-                setOnLongClickListener { deleteChat(c); true }
-            }
+            val c = chats[p]; val v = h.itemView
+            v.isActivated = c === cur
+            v.findViewById<TextView>(R.id.ct).text = c.title
+            v.setOnClickListener { openChat(c) }
+            v.findViewById<View>(R.id.crename).setOnClickListener { renameChat(c) }
+            v.findViewById<View>(R.id.cdel).setOnClickListener { deleteChat(c) }
         }
     }
 }
