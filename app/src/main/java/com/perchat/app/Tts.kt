@@ -468,13 +468,14 @@ class VoiceUi(private val a: AppCompatActivity, private val sp: Speaker, private
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                 val tv = super.getView(position, convertView, parent) as TextView
                 tv.text = rows[position].label
+                tv.setTextColor(Pal.text)
                 tv.setCompoundDrawablesRelativeWithIntrinsicBounds(rows[position].icon, 0, 0, 0)
                 tv.compoundDrawablePadding = dp(16)
-                tv.compoundDrawableTintList = ColorStateList.valueOf(0xFF9AA0A6.toInt())
+                tv.compoundDrawableTintList = ColorStateList.valueOf(Pal.dim)
                 return tv
             }
         }
-        AlertDialog.Builder(a).setTitle(title).setAdapter(adapter) { _, i -> rows[i].act() }
+        Pal.dialog(a).setTitle(title).setAdapter(adapter) { _, i -> rows[i].act() }
             .setNegativeButton(negative) { _, _ -> onNeg() }.show()
     }
 
@@ -514,7 +515,7 @@ class VoiceUi(private val a: AppCompatActivity, private val sp: Speaker, private
         dirs.forEach { labels.add(Voices.label(it)) }
         labels.add("Download more voices…")
         val curIdx = if (!isModel()) 0 else (dirs.indexOfFirst { it.name == modelDir() } + 1).coerceAtLeast(0)
-        AlertDialog.Builder(a).setTitle("Voice engine")
+        Pal.dialog(a).setTitle("Voice engine")
             .setSingleChoiceItems(labels.toTypedArray(), curIdx) { d, i ->
                 d.dismiss()
                 when {
@@ -533,7 +534,7 @@ class VoiceUi(private val a: AppCompatActivity, private val sp: Speaker, private
             engines.forEach { labels.add(it.label) }
             val cur = prefs.getString("sys_engine", "") ?: ""
             val curIdx = if (cur.isEmpty()) 0 else (engines.indexOfFirst { it.name == cur } + 1).coerceAtLeast(0)
-            AlertDialog.Builder(a).setTitle("System speech engine")
+            Pal.dialog(a).setTitle("System speech engine")
                 .setSingleChoiceItems(labels.toTypedArray(), curIdx) { d, i ->
                     prefs.edit().putString("sys_engine", if (i == 0) "" else engines[i - 1].name).putString("sys_voice", "").apply()
                     d.dismiss(); show()
@@ -553,7 +554,7 @@ class VoiceUi(private val a: AppCompatActivity, private val sp: Speaker, private
             vs.forEach { labels.add(it.locale.displayName + " · " + it.name + if (it.isNetworkConnectionRequired) "  (online)" else "") }
             val cur = prefs.getString("sys_voice", "") ?: ""
             val curIdx = if (cur.isEmpty()) 0 else (vs.indexOfFirst { it.name == cur } + 1).coerceAtLeast(0)
-            AlertDialog.Builder(a).setTitle("System voice")
+            Pal.dialog(a).setTitle("System voice")
                 .setSingleChoiceItems(labels.toTypedArray(), curIdx) { d, i ->
                     prefs.edit().putString("sys_voice", if (i == 0) "" else vs[i - 1].name).apply()
                     d.dismiss(); test()
@@ -569,13 +570,13 @@ class VoiceUi(private val a: AppCompatActivity, private val sp: Speaker, private
             val cur = prefs.getInt("tts_sid", 0)
             if (n <= 1) { toast("This voice has a single speaker."); show(); return@withNeural }
             if (n == Voices.kokoroNames.size) {
-                AlertDialog.Builder(a).setTitle("Speaker")
+                Pal.dialog(a).setTitle("Speaker")
                     .setSingleChoiceItems(Voices.kokoroNames.toTypedArray(), cur.coerceIn(0, n - 1)) { d, i ->
                         prefs.edit().putInt("tts_sid", i).apply(); d.dismiss(); test(); show()
                     }.setNegativeButton("Back") { _, _ -> show() }.show()
             } else {
-                val e = EditText(a).apply { inputType = InputType.TYPE_CLASS_NUMBER; setText(cur.toString()); setPadding(dp(24), dp(16), dp(24), dp(16)) }
-                AlertDialog.Builder(a).setTitle("Speaker number (0–${n - 1})").setView(e)
+                val e = EditText(a).apply { inputType = InputType.TYPE_CLASS_NUMBER; setText(cur.toString()); setTextColor(Pal.text); setPadding(dp(24), dp(16), dp(24), dp(16)) }
+                Pal.dialog(a).setTitle("Speaker number (0–${n - 1})").setView(e)
                     .setPositiveButton("Save") { _, _ ->
                         prefs.edit().putInt("tts_sid", (e.text.toString().toIntOrNull() ?: 0).coerceIn(0, n - 1)).apply(); test(); show()
                     }.setNegativeButton("Back") { _, _ -> show() }.show()
@@ -584,7 +585,7 @@ class VoiceUi(private val a: AppCompatActivity, private val sp: Speaker, private
     }
 
     private fun pickSpeed() {
-        val tv = TextView(a).apply { textSize = 16f; setPadding(dp(24), dp(16), dp(24), 0) }
+        val tv = TextView(a).apply { textSize = 16f; setTextColor(Pal.text); setPadding(dp(24), dp(16), dp(24), 0) }
         val sb = SeekBar(a).apply {
             max = 150
             progress = ((sp.speed() * 100).toInt() - 50).coerceIn(0, 150)
@@ -598,7 +599,7 @@ class VoiceUi(private val a: AppCompatActivity, private val sp: Speaker, private
         })
         upd()
         val box = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL; addView(tv); addView(sb) }
-        AlertDialog.Builder(a).setTitle("Speech speed").setView(box)
+        Pal.dialog(a).setTitle("Speech speed").setView(box)
             .setPositiveButton("Save") { _, _ -> prefs.edit().putFloat("tts_speed", (sb.progress + 50) / 100f).apply(); test(); show() }
             .setNegativeButton("Cancel") { _, _ -> show() }.show()
     }
@@ -621,7 +622,7 @@ class VoiceUi(private val a: AppCompatActivity, private val sp: Speaker, private
     }
 
     private fun confirmDelete(id: String, label: String) {
-        AlertDialog.Builder(a).setTitle("Delete voice?").setMessage(label)
+        Pal.dialog(a).setTitle("Delete voice?").setMessage(label)
             .setPositiveButton("Delete") { _, _ -> sp.deleteModel(id) { showCatalog() } }
             .setNegativeButton("Cancel") { _, _ -> showCatalog() }.show()
     }
@@ -629,10 +630,11 @@ class VoiceUi(private val a: AppCompatActivity, private val sp: Speaker, private
     private fun askLink() {
         val e = EditText(a).apply {
             hint = "https://…/vits-piper-….tar.bz2"
+            setTextColor(Pal.text); setHintTextColor(Pal.dim)
             inputType = InputType.TYPE_TEXT_VARIATION_URI
             setPadding(dp(24), dp(16), dp(24), dp(16))
         }
-        AlertDialog.Builder(a).setTitle("Voice package link")
+        Pal.dialog(a).setTitle("Voice package link")
             .setMessage("A sherpa-onnx Piper (vits-piper-…) or Kokoro package in .tar.bz2 format.")
             .setView(e)
             .setPositiveButton("Download") { _, _ ->
@@ -647,13 +649,13 @@ class VoiceUi(private val a: AppCompatActivity, private val sp: Speaker, private
 
     private fun startDownload(url: String, id: String, label: String) {
         val bar = ProgressBar(a, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100; isIndeterminate = true }
-        val tv = TextView(a).apply { text = "Connecting…"; textSize = 14f }
+        val tv = TextView(a).apply { text = "Connecting…"; textSize = 14f; setTextColor(Pal.text) }
         val box = LinearLayout(a).apply {
             orientation = LinearLayout.VERTICAL; setPadding(dp(24), dp(20), dp(24), dp(8))
             addView(tv); addView(bar)
         }
         var cancelled = false
-        val dlg = AlertDialog.Builder(a).setTitle("Downloading $label").setView(box).setCancelable(false)
+        val dlg = Pal.dialog(a).setTitle("Downloading $label").setView(box).setCancelable(false)
             .setNegativeButton("Cancel") { _, _ -> cancelled = true }.show()
         thread {
             try {
