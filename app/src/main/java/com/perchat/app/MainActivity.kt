@@ -73,6 +73,8 @@ class MainActivity : AppCompatActivity() {
     private val adapter = MsgAdapter()
     private lateinit var speaker: Speaker
     private var speakingMsg: Msg? = null
+    private var streamMsg: Msg? = null   // reply being read aloud while it is still being written
+    private var streamPos = 0
     private val chatAdapter = ChatListAdapter()
     private val pending = mutableListOf<JSONObject>()
     private val token = java.util.UUID.randomUUID().toString().take(8)
@@ -332,6 +334,7 @@ class MainActivity : AppCompatActivity() {
     private fun onChunk(id: String, s: String) {
         if (!mine(id)) return
         activeMsg!!.apply { text += s; loading = false }
+        feedSpeech(activeMsg!!, false)
         arm(45000); touch()
     }
 
@@ -339,6 +342,7 @@ class MainActivity : AppCompatActivity() {
         if (!mine(id)) return
         val m = activeMsg!!
         if (m.genning) return
+        if (streamMsg === m) { feedSpeech(m, true); speaker.close(); streamMsg = null }
         val r = parseReply(m.text)
         m.text = r.text
         r.title?.let { t -> activeChat?.let { c -> if (c.autoTitle && t.isNotBlank()) { c.title = t; c.autoTitle = false } } }
@@ -352,7 +356,6 @@ class MainActivity : AppCompatActivity() {
         m.loading = false
         if (m.text.isBlank()) m.text = "⚠️ Empty response. Try again."
         finishReq()
-        if (prefs.getBoolean("tts_auto", false) && !m.text.startsWith("⚠️")) toggleSpeak(m)
     }
 
     private fun onErr(id: String, msg: String) {
@@ -363,6 +366,7 @@ class MainActivity : AppCompatActivity() {
             if (msg.startsWith("No response")) genQueue.clear()
             nextPic(m); return
         }
+        if (streamMsg === m) { speaker.close(); streamMsg = null }
         m.apply { loading = false; text = (if (text.isBlank()) "" else text + "\n\n") + "⚠️ " + msg.take(300) }
         finishReq()
     }
@@ -428,6 +432,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun go(ai: Msg, um: Msg?) {
         busy = true; activeMsg = ai; activeChat = cur; activeReq = ++reqCounter
+        streamMsg = null
+        if (prefs.getBoolean("tts_auto", false)) {
+            streamMsg = ai; streamPos = 0; speakingMsg = ai
+            speaker.begin {
+                if (speakingMsg === ai) { speakingMsg = null; adapter.notifyDataSetChanged() }
+                if (streamMsg === ai) streamMsg = null
+            }
+        }
         val m = JSONObject().put("id", key()).put("type", "text").put("h", history())
         um?.imgAttach?.let { pth -> dataUrl(pth)?.let { du -> m.put("img", du) } }
         exec(m)
@@ -448,6 +460,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun stop() {
+        stopSpeaking()
         activeMsg?.apply { loading = false; genning = false; if (text.isBlank() && pics.isEmpty()) text = "Stopped." }
         activeReq = -1; finishReq()
     }
@@ -559,12 +572,14 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- speech ----------
     private fun stopSpeaking() {
+        streamMsg = null
         speaker.stop()
         if (speakingMsg != null) { speakingMsg = null; adapter.notifyDataSetChanged() }
     }
 
     private fun toggleSpeak(m: Msg) {
         if (speakingMsg === m) { stopSpeaking(); return }
+        streamMsg = null
         val txt = speechText(shown(m.text))
         if (txt.isBlank()) { toast("Nothing to read"); return }
         speakingMsg = m
@@ -572,6 +587,27 @@ class MainActivity : AppCompatActivity() {
         speaker.speak(txt) {
             if (speakingMsg === m) { speakingMsg = null; adapter.notifyDataSetChanged() }
         }
+    }
+
+    // speaks every finished sentence of a reply as soon as it has been written
+    private fun feedSpeech(m: Msg, final: Boolean) {
+        if (streamMsg !== m) return
+        val raw = shown(m.text)
+        if (streamPos > raw.length) streamPos = raw.length
+        val seg = raw.substring(streamPos)
+        if (seg.isBlank()) return
+        var cut = seg.length
+        if (!final) {
+            val b = Regex("""[.!?]\s|\n""").findAll(seg).lastOrNull() ?: return
+            cut = b.range.last + 1
+            if (cut < 25) return
+            // do not read half a code block
+            val fences = Regex("```").findAll(raw.substring(0, streamPos + cut)).count()
+            if (fences % 2 == 1) return
+        }
+        val say = speechText(seg.substring(0, cut))
+        streamPos += cut
+        if (say.isNotBlank()) speaker.add(say)
     }
 
     override fun onDestroy() {

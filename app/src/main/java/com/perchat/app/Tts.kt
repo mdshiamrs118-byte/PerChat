@@ -181,36 +181,109 @@ class Speaker(private val ctx: Context, private val prefs: SharedPreferences, pr
     private var onEnd: (() -> Unit)? = null
     var onError: (String) -> Unit = {}
 
+    // speech session (main thread): begin() -> add()* -> close()
+    private var neuralMode: String? = null
+    private var sNext = 0
+    private var sDone = 0
+    private var sClosed = false
+    private var sysUp = false
+    private val backlog = mutableListOf<Pair<Int, String>>()
+
+    // neural playback state (worker thread only)
+    private var nTrack: AudioTrack? = null
+    private var nGen = -1
+    private var nFrames = 0L
+
     fun mode(): String = prefs.getString("tts_engine", "system") ?: "system"
     fun speed(): Float = prefs.getFloat("tts_speed", 1.0f)
     private fun sid(): Int = prefs.getInt("tts_sid", 0)
 
-    fun speak(text: String, end: () -> Unit) {
+    /** Speaks a finished text. */
+    fun speak(text: String, end: () -> Unit) { begin(end); add(text); close() }
+
+    /** Starts a session. Text can then be fed piece by piece with add() while it is still being written. */
+    fun begin(end: () -> Unit) {
         stop()
         val my = gen
         onEnd = end
+        sNext = 0; sDone = 0; sClosed = false; sysUp = false; backlog.clear()
         val m = mode()
+        var dirName: String? = null
         if (m.startsWith("model:")) {
             val d = m.removePrefix("model:")
-            if (File(Voices.root(ctx), d).isDirectory) { speakNeural(d, text, my); return }
-            prefs.edit().putString("tts_engine", "system").apply()
+            if (File(Voices.root(ctx), d).isDirectory) dirName = d
+            else prefs.edit().putString("tts_engine", "system").apply()
         }
-        speakSystem(text, my)
+        neuralMode = dirName
+        val dir = dirName
+        if (dir != null) {
+            // load the voice while the first sentences are still being written
+            exec.execute {
+                try { cleanupStale(my); if (my == gen) loadNeural(dir) }
+                catch (e: Throwable) { fail(my, "Voice error: ${e.message}") }
+            }
+        } else {
+            withSys(my) { t ->
+                if (my != gen) return@withSys
+                configureSys(t)
+                t.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(id: String?) {}
+                    override fun onDone(id: String?) { ui.post { if (my == gen) { sDone++; checkEnd(my) } } }
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(id: String?) { fail(my, "Speech error") }
+                    override fun onError(id: String?, code: Int) { fail(my, "Speech error ($code)") }
+                })
+                sysUp = true
+                backlog.forEach { (i, p) -> t.speak(p, TextToSpeech.QUEUE_ADD, null, "pc-$my-$i") }
+                backlog.clear()
+            }
+        }
     }
+
+    fun add(text: String) {
+        val my = gen
+        for (p in chunk(text, 1500)) {
+            val i = sNext++
+            val d = neuralMode
+            val t = sys
+            if (d != null) neuralSegment(d, p, my)
+            else if (sysUp && t != null) t.speak(p, TextToSpeech.QUEUE_ADD, null, "pc-$my-$i")
+            else backlog.add(Pair(i, p))
+        }
+    }
+
+    /** No more text will come; the session ends when everything has been spoken. */
+    fun close() {
+        sClosed = true
+        val my = gen
+        if (neuralMode != null) neuralFinish(my) else checkEnd(my)
+    }
+
+    private fun checkEnd(my: Int) { if (my == gen && sClosed && sDone >= sNext) finished(my) }
 
     fun stop() {
         gen++
         onEnd = null
+        backlog.clear()
         try { sys?.stop() } catch (_: Exception) {}
         track?.let { try { it.pause(); it.flush() } catch (_: Exception) {} }
+        val g = gen
+        try { exec.execute { try { cleanupStale(g) } catch (_: Throwable) {} } } catch (_: Exception) {}
     }
 
     fun release() {
         stop()
         try { sys?.shutdown() } catch (_: Exception) {}
         sys = null
-        exec.execute { try { neural?.release() } catch (_: Throwable) {}; neural = null }
-        exec.shutdown()
+        try {
+            exec.execute {
+                try { nTrack?.release() } catch (_: Throwable) {}
+                nTrack = null
+                try { neural?.release() } catch (_: Throwable) {}
+                neural = null
+            }
+            exec.shutdown()
+        } catch (_: Exception) {}
     }
 
     private fun finished(my: Int) {
@@ -218,7 +291,7 @@ class Speaker(private val ctx: Context, private val prefs: SharedPreferences, pr
     }
 
     private fun fail(my: Int, msg: String) {
-        ui.post { if (my == gen) { onError(msg); val e = onEnd; onEnd = null; e?.invoke() } }
+        ui.post { if (my == gen) { val e = onEnd; stop(); onError(msg); e?.invoke() } }
     }
 
     /* ---------- Android system TTS ---------- */
@@ -257,25 +330,6 @@ class Speaker(private val ctx: Context, private val prefs: SharedPreferences, pr
         try {
             if (v != null) t.setVoice(v) else t.setLanguage(Locale.getDefault())
         } catch (_: Exception) {}
-    }
-
-    private fun speakSystem(text: String, my: Int) {
-        withSys(my) { t ->
-            if (my != gen) return@withSys
-            configureSys(t)
-            val parts = chunk(text, 1500)
-            if (parts.isEmpty()) { finished(my); return@withSys }
-            t.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                override fun onStart(id: String?) {}
-                override fun onDone(id: String?) { if (id == "pc-$my-${parts.size - 1}") finished(my) }
-                @Deprecated("Deprecated in Java")
-                override fun onError(id: String?) { fail(my, "Speech error") }
-                override fun onError(id: String?, code: Int) { fail(my, "Speech error ($code)") }
-            })
-            parts.forEachIndexed { i, p ->
-                t.speak(p, if (i == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD, null, "pc-$my-$i")
-            }
-        }
     }
 
     private fun chunk(s: String, max: Int): List<String> {
@@ -325,49 +379,79 @@ class Speaker(private val ctx: Context, private val prefs: SharedPreferences, pr
         }
     }
 
-    private fun speakNeural(dirName: String, text: String, my: Int) {
+    private fun cleanupStale(my: Int) {
+        val t = nTrack
+        if (t != null && nGen != my) {
+            try { t.release() } catch (_: Throwable) {}
+            nTrack = null
+            if (track === t) track = null
+        }
+    }
+
+    private fun newTrack(rate: Int): AudioTrack {
+        val minBuf = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_FLOAT)
+        val buf = maxOf(minBuf, rate * 4 * 4) // about 4 seconds of buffer so generation stays ahead of playback
+        return AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
+                    .setSampleRate(rate)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build()
+            )
+            .setBufferSizeInBytes(buf)
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build()
+    }
+
+    // generates one piece of text and streams it into the session's shared AudioTrack
+    private fun neuralSegment(dirName: String, text: String, my: Int) {
         exec.execute {
-            var at: AudioTrack? = null
             try {
+                cleanupStale(my)
+                if (my != gen) return@execute
                 val tts = loadNeural(dirName)
                 if (my != gen) return@execute
-                val rate = tts.sampleRate()
-                val minBuf = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_FLOAT)
-                val buf = maxOf(minBuf, rate * 4 * 4) // about 4 seconds of buffer so generation stays ahead
-                at = AudioTrack.Builder()
-                    .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
-                    )
-                    .setAudioFormat(
-                        AudioFormat.Builder()
-                            .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
-                            .setSampleRate(rate)
-                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build()
-                    )
-                    .setBufferSizeInBytes(buf)
-                    .setTransferMode(AudioTrack.MODE_STREAM)
-                    .build()
-                track = at
-                if (my != gen) return@execute
-                at.play()
-                var frames = 0L
+                var at = nTrack
+                if (at == null) {
+                    at = newTrack(tts.sampleRate())
+                    nTrack = at; nGen = my; nFrames = 0L; track = at
+                    at.play()
+                }
                 val player = at
                 tts.generateWithCallback(text = text, sid = sid(), speed = speed()) { samples ->
                     if (my != gen) 0
-                    else { player.write(samples, 0, samples.size, AudioTrack.WRITE_BLOCKING); frames += samples.size; 1 }
+                    else { player.write(samples, 0, samples.size, AudioTrack.WRITE_BLOCKING); nFrames += samples.size; 1 }
                 }
-                if (my != gen) return@execute
-                at.stop()
-                val deadline = System.currentTimeMillis() + (frames * 1000L / rate) + 3000
-                while (my == gen && at.playbackHeadPosition < frames && System.currentTimeMillis() < deadline) Thread.sleep(40)
+            } catch (e: Throwable) {
+                fail(my, "Voice error: ${e.message}")
+            }
+        }
+    }
+
+    // runs after the last piece: waits until the audio has really been played, then ends the session
+    private fun neuralFinish(my: Int) {
+        exec.execute {
+            try {
+                cleanupStale(my)
+                val at = nTrack
+                if (at != null && nGen == my) {
+                    if (my == gen) {
+                        at.stop()
+                        val deadline = System.currentTimeMillis() + (nFrames * 1000L / at.sampleRate) + 3000
+                        while (my == gen && at.playbackHeadPosition < nFrames && System.currentTimeMillis() < deadline) Thread.sleep(40)
+                    }
+                    try { at.release() } catch (_: Throwable) {}
+                    nTrack = null
+                    if (track === at) track = null
+                }
                 finished(my)
             } catch (e: Throwable) {
                 fail(my, "Voice error: ${e.message}")
-            } finally {
-                try { at?.release() } catch (_: Throwable) {}
-                if (track === at) track = null
             }
         }
     }
