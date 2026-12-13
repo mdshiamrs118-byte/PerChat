@@ -144,7 +144,7 @@ class MainActivity : AppCompatActivity() {
         "Every prompt needs subject, style, lighting, colors and composition. After the prompt always add ' --no ' followed by a short comma-separated list of things that must NOT appear in THAT image, chosen by you to fit it (people: extra fingers, deformed hands, bad anatomy, blurry face; logos: photo, clutter, tiny text, gradients; scenery: people, text, watermark; and so on). Example: [[IMAGE: landscape | misty pine forest at sunrise, golden rays, cinematic, ultra detailed --no people, text, watermark, oversaturated]]. " +
         "For edits or follow-ups write a complete new prompt that includes the details of the earlier image. Use tags only when an image is wanted. Never output JSON or tool calls." +
         (if (webOn()) " INTERNET: you can use the internet. Today is " + java.text.SimpleDateFormat("EEEE, MMMM d, yyyy", java.util.Locale.US).format(java.util.Date()) + ". " +
-            "For news, current events, prices, weather, sports, recent facts, anything you are unsure about, or when the user shares a link, do NOT guess. Reply with ONLY [[SEARCH: short search query]] (or [[READ: full https url]] to open one specific page) and nothing else. " +
+            "For news, current events, prices, weather, sports, recent facts, anything you are unsure about, or when the user shares a link, do NOT guess. First write ONE short friendly sentence telling the user what you are about to do (vary it, e.g. 'Let me look that up.', 'Searching the web for that…', 'One sec, I'll check the latest.', 'Let me open that page.'), then on the next line put [[SEARCH: short search query]] (or [[READ: full https url]] to open one specific page). Write nothing else and never state facts before you have the results. " +
             "You will then receive the results and must write the final answer from them, naming the sites you used. Use web tags only when the internet is really needed, never for chit-chat, code, math or things you know well." else "") +
         (if (cur.autoTitle) " CHAT TITLE: also end your reply with [[TITLE: a 2 to 5 word title for this conversation]] on its own last line." else "") +
         (if (cur.summary.isNotBlank()) " MEMORY of the earlier part of this conversation (older messages are no longer shown, use this as background): " + cur.summary else "")
@@ -740,11 +740,19 @@ class MainActivity : AppCompatActivity() {
         if (!mine(id)) return
         val m = activeMsg!!
         if (m.genning) return
-        if (streamMsg === m) { feedSpeech(m, true); speaker.close(); streamMsg = null }
         val r = parseReply(m.text)
-        if (r.tools.isNotEmpty() && webOn() && toolRound < 3) {
+        val usingTools = r.tools.isNotEmpty() && webOn() && toolRound < 3
+        val lead = if (usingTools) r.text.trim().let { if (it.length in 1..200) it else "" }
+                   else ""
+        val spokenLead = if (usingTools && lead.isBlank()) (if (r.tools[0].first == "SEARCH") "Let me look that up." else "Let me open that page.") else ""
+        if (streamMsg === m) {
+            feedSpeech(m, true)
+            if (spokenLead.isNotBlank()) speaker.add(spokenLead)   // the model forgot to announce the search, so we do it
+            speaker.close(); streamMsg = null
+        }
+        if (usingTools) {
             r.title?.let { t -> activeChat?.let { c -> if (c.autoTitle && t.isNotBlank()) { c.title = t; c.autoTitle = false } } }
-            runTools(m, r.tools); return
+            runTools(m, r.tools, lead.ifBlank { spokenLead }); return
         }
         m.text = if (r.text.isBlank() && r.tools.isNotEmpty() && r.pics.isEmpty()) "I couldn't find a clear answer online. Try rephrasing your question." else r.text
         if (pendingSources.isNotEmpty()) { m.sources.addAll(pendingSources.distinctBy { it.url }.take(5)); pendingSources.clear() }
@@ -824,10 +832,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ---------- internet tools ----------
-    private fun runTools(m: Msg, calls: List<Pair<String, String>>) {
+    private fun runTools(m: Msg, calls: List<Pair<String, String>>, lead: String) {
         toolRound++
-        toolTurns.add(JSONObject().put("role", "assistant").put("content", calls.joinToString("\n") { "[[${it.first}: ${it.second}]]" }))
-        m.text = ""; m.loading = true
+        val tags = calls.joinToString("\n") { "[[${it.first}: ${it.second}]]" }
+        toolTurns.add(JSONObject().put("role", "assistant").put("content", (lead + "\n" + tags).trim()))
+        m.text = lead + "\n\n"; m.loading = true
         val first = calls[0]
         m.status = if (first.first == "SEARCH") "Searching the web for “${first.second.take(60)}”…" else "Reading ${Web.hostOf(first.second)}…"
         arm(100000); refresh()
@@ -936,7 +945,7 @@ class MainActivity : AppCompatActivity() {
         busy = true; activeMsg = ai; activeChat = cur; activeReq = ++reqCounter
         streamMsg = null
         if (prefs.getBoolean("tts_auto", false) || convoOn) {
-            streamMsg = ai; streamPos = if (cont) shown(ai.text).length else 0; speakingMsg = ai
+            streamMsg = ai; streamPos = if (cont || tool) shown(ai.text).length else 0; speakingMsg = ai
             speaker.begin {
                 if (speakingMsg === ai) { speakingMsg = null; adapter.notifyDataSetChanged() }
                 if (streamMsg === ai) streamMsg = null
@@ -1567,6 +1576,11 @@ class MainActivity : AppCompatActivity() {
             }
             val st = shown(m.text)
             val blocks = v.findViewById<LinearLayout>(R.id.blocks)
+            val statusTv = v.findViewById<TextView>(R.id.status)
+            statusTv.visibility = if (st.isNotBlank() && m.loading && m.status.isNotBlank()) View.VISIBLE else View.GONE
+            statusTv.text = m.status
+            statusTv.setTextColor(Pal.accent)
+            statusTv.compoundDrawableTintList = ColorStateList.valueOf(Pal.accent)
             if (st.isBlank()) {
                 blocks.visibility = View.GONE; blocks.removeAllViews()
                 if (m.loading && m.pics.isEmpty()) {
