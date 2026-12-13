@@ -19,8 +19,9 @@ jobs:
           tar -xjf sherpa.tar.bz2 -C app/src/main ./jniLibs/arm64-v8a ./jniLibs/armeabi-v7a
           find app/src/main/jniLibs -name README.md -delete
           ls -R app/src/main/jniLibs
-      - run: gradle assembleDebug --no-daemon
+      - run: gradle assembleRelease --no-daemon
       - uses: actions/upload-artifact@v4
         with:
-          name: PerChat-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: PerChat-release
+          path: app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
