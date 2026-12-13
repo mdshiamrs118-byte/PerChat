@@ -1,0 +1,7 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:id="@+id/fhead" android:layout_width="match_parent" android:layout_height="46dp" android:gravity="center_vertical" android:orientation="horizontal" android:paddingStart="16dp" android:paddingEnd="8dp" android:background="?attr/selectableItemBackground">
+    <ImageView android:id="@+id/fchev" android:layout_width="22dp" android:layout_height="22dp" android:src="@drawable/ic_chev_d" android:tag="i:dim" android:tint="@color/dim"/>
+    <ImageView android:layout_width="20dp" android:layout_height="20dp" android:layout_marginStart="8dp" android:src="@drawable/ic_folder" android:tag="i:accent" android:tint="@color/accent"/>
+    <TextView android:id="@+id/fname" android:tag="c:text" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:layout_marginStart="12dp" android:maxLines="1" android:ellipsize="end" android:textColor="@color/text" android:textSize="15sp" android:fontFamily="sans-serif-medium"/>
+    <TextView android:id="@+id/fcount" android:tag="c:dim" android:layout_width="wrap_content" android:layout_height="wrap_content" android:textColor="@color/dim" android:textSize="12sp"/>
+    <ImageButton android:id="@+id/fmore" android:layout_width="34dp" android:layout_height="34dp" android:padding="7dp" android:scaleType="fitCenter" android:src="@drawable/ic_more" android:tag="i:dim" android:tint="@color/dim" android:background="?attr/selectableItemBackgroundBorderless" android:contentDescription="Folder options"/>
+</LinearLayout>

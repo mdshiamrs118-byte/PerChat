@@ -8,4 +8,11 @@
     </style>
     <style name="DlgDark" parent="Theme.AppCompat.Dialog.Alert"/>
     <style name="DlgLight" parent="Theme.AppCompat.Light.Dialog.Alert"/>
+    <style name="PopTheme" parent="Theme.AppCompat.Dialog">
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowIsFloating">true</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:windowAnimationStyle">@android:style/Animation.Dialog</item>
+    </style>
 </resources>

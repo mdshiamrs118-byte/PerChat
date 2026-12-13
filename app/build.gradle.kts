@@ -2,7 +2,7 @@ plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
 android {
     namespace = "com.perchat.app"
     compileSdk = 34
-    defaultConfig { applicationId = "com.perchat.app"; minSdk = 29; targetSdk = 34; versionCode = (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0) + 10; versionName = "1.4"; ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") } }
+    defaultConfig { applicationId = "com.perchat.app"; minSdk = 29; targetSdk = 34; versionCode = (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0) + 10; versionName = "1.5"; ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") } }
     signingConfigs {
         create("fixed") {
             storeFile = file("perchat.keystore")

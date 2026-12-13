@@ -61,8 +61,14 @@ class Msg(val user: Boolean, var text: String, var loading: Boolean = false) {
 class Chat(val id: String, var title: String, val msgs: MutableList<Msg> = mutableListOf()) {
     var autoTitle = false
     var pinned = false
+    var folder = ""
     var summary = ""
     var sumCount = 0
+}
+class Folder(val id: String, var name: String, var open: Boolean = true)
+private sealed class LRow {
+    class Head(val f: Folder, val count: Int) : LRow()
+    class Item(val c: Chat, val indent: Boolean) : LRow()
 }
 private class Parsed(val text: String, val pics: List<Pic>, val title: String?)
 
@@ -76,7 +82,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var searchBox: EditText
     private lateinit var speechIn: SpeechInput
     private var query = ""
-    private var chatItems = listOf<Chat>()
+    private var rows = listOf<LRow>()
+    private val folders = mutableListOf<Folder>()
+    private lateinit var jump: ImageButton
+    private class SideReq(val onChunk: (String) -> Unit, val onDone: (Boolean) -> Unit) { var timeout: Runnable? = null }
+    private val side = HashMap<String, SideReq>()
     private var convoOn = false
     private var convoFails = 0
     private var convoUi: ConvoUi? = null
@@ -268,13 +278,22 @@ class MainActivity : AppCompatActivity() {
         findViewById<View>(R.id.attach).setOnClickListener { pick.launch(arrayOf("*/*")) }
         attachChip.setOnClickListener { attachImg?.let { File(it).delete() }; attachImg = null; attachName = null; attachText = null; showChip() }
         loadChats()
+        loadFolders()
 
         list.layoutManager = LinearLayoutManager(this)
         (list.itemAnimator as SimpleItemAnimator).supportsChangeAnimations = false
         list.adapter = adapter
+        jump = findViewById(R.id.jump)
         list.addOnScrollListener(object : RecyclerView.OnScrollListener() {
-            override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) { follow = !rv.canScrollVertically(1) }
+            override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) { follow = !rv.canScrollVertically(1); updateJump() }
         })
+        jump.setOnClickListener {
+            follow = true
+            list.scrollToPosition(maxOf(0, adapter.itemCount - 1))
+            list.post { list.scrollBy(0, 100000); updateJump() }
+        }
+        findViewById<View>(R.id.newFolder).setOnClickListener { newFolderPopup() }
+        findViewById<View>(R.id.toolsBtn).setOnClickListener { showTools() }
         findViewById<RecyclerView>(R.id.chatList).apply { layoutManager = LinearLayoutManager(this@MainActivity); adapter = chatAdapter }
 
         // greeting + suggestions
@@ -486,7 +505,7 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- backup / restore ----------
     private fun doBackup(uri: Uri) {
-        val json = chatsToJson { File(it).name }.toString()
+        val json = JSONObject().put("v", 2).put("chats", chatsToJson { File(it).name }).put("folders", foldersToJson()).toString()
         val names = linkedSetOf<String>()
         chats.forEach { c -> c.msgs.forEach { m ->
             m.pics.forEach { p -> p.path?.let { names.add(File(it).name) } }
@@ -524,8 +543,14 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 val j = json ?: throw IllegalStateException("This isn't a PerChat backup")
-                val parsed = chatsFromJson(JSONArray(j)) { File(filesDir, it).path }
+                val tok = org.json.JSONTokener(j).nextValue()
+                val chatArr = if (tok is JSONObject) tok.getJSONArray("chats") else tok as JSONArray
+                val folderArr = if (tok is JSONObject) tok.optJSONArray("folders") else null
+                val parsed = chatsFromJson(chatArr) { File(filesDir, it).path }
+                val newFolders = folderArr?.let { foldersFromJson(it) } ?: emptyList()
                 runOnUiThread {
+                    newFolders.forEach { f -> if (folders.none { it.id == f.id }) folders.add(f) }
+                    saveFolders()
                     var added = 0
                     parsed.forEach { c -> if (chats.none { it.id == c.id }) { chats.add(c); added++ } }
                     chats.sortByDescending { it.id.toLongOrNull() ?: 0L }
@@ -537,14 +562,120 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ---------- chat list: search + pinning ----------
-    private fun visibleChats(): List<Chat> {
-        val q = query.trim().lowercase()
-        val l = if (q.isEmpty()) chats.toList()
-        else chats.filter { c -> c.title.lowercase().contains(q) || c.msgs.any { it.text.lowercase().contains(q) } }
-        return l.sortedByDescending { it.pinned }
+    private fun updateJump() {
+        if (::jump.isInitialized) jump.visibility = if (list.canScrollVertically(1) && cur.msgs.size > 1) View.VISIBLE else View.GONE
     }
 
-    private fun refreshChatList() { chatItems = visibleChats(); chatAdapter.notifyDataSetChanged() }
+    private fun buildRows(): List<LRow> {
+        val q = query.trim().lowercase()
+        if (q.isNotEmpty())
+            return chats.filter { c -> c.title.lowercase().contains(q) || c.msgs.any { it.text.lowercase().contains(q) } }
+                .sortedByDescending { it.pinned }.map { LRow.Item(it, false) }
+        val out = mutableListOf<LRow>()
+        folders.forEach { f ->
+            val inside = chats.filter { it.folder == f.id }.sortedByDescending { it.pinned }
+            out.add(LRow.Head(f, inside.size))
+            if (f.open) inside.forEach { out.add(LRow.Item(it, true)) }
+        }
+        chats.filter { c -> folders.none { it.id == c.folder } }.sortedByDescending { it.pinned }.forEach { out.add(LRow.Item(it, false)) }
+        return out
+    }
+
+    private fun refreshChatList() { rows = buildRows(); chatAdapter.notifyDataSetChanged() }
+
+    private fun foldersToJson(): JSONArray {
+        val a = JSONArray()
+        folders.forEach { a.put(JSONObject().put("id", it.id).put("name", it.name).put("open", it.open)) }
+        return a
+    }
+
+    private fun foldersFromJson(a: JSONArray): List<Folder> =
+        (0 until a.length()).map { val o = a.getJSONObject(it); Folder(o.getString("id"), o.getString("name"), o.optBoolean("open", true)) }
+
+    private fun saveFolders() { prefs.edit().putString("folders", foldersToJson().toString()).apply() }
+    private fun loadFolders() { try { folders.addAll(foldersFromJson(JSONArray(prefs.getString("folders", "[]")))) } catch (_: Exception) {} }
+
+    private fun newFolderPopup(then: (Folder) -> Unit = {}) {
+        val e = editBox("").apply { hint = "Folder name"; minLines = 1; maxLines = 1; setSingleLine(true) }
+        Pal.dialog(this).setTitle("New folder").setView(e)
+            .setPositiveButton("Create") { _, _ ->
+                val n = e.text.toString().trim()
+                if (n.isNotEmpty()) { val f = Folder(newId(), n.take(40)); folders.add(f); saveFolders(); refreshChatList(); then(f) }
+            }.setNegativeButton("Cancel", null).show()
+    }
+
+    private fun chatMenu(c: Chat) {
+        showRows(this, c.title.take(40), listOf(
+            MenuRow(if (c.pinned) "Unpin" else "Pin to top", R.drawable.ic_pin) { c.pinned = !c.pinned; save(); refreshChatList() },
+            MenuRow("Rename", R.drawable.ic_pencil) { renameChat(c) },
+            MenuRow("Move to folder", R.drawable.ic_folder) { moveToFolder(c) },
+            MenuRow("Delete chat", R.drawable.ic_trash) { deleteChat(c) }
+        ))
+    }
+
+    private fun moveToFolder(c: Chat) {
+        val labels = mutableListOf("No folder")
+        folders.forEach { labels.add(it.name) }
+        labels.add("New folder…")
+        val cur = folders.indexOfFirst { it.id == c.folder }.let { if (it < 0) 0 else it + 1 }
+        Pal.dialog(this).setTitle("Move to folder")
+            .setSingleChoiceItems(labels.toTypedArray(), cur) { d, i ->
+                d.dismiss()
+                when {
+                    i == 0 -> { c.folder = ""; save(); refreshChatList() }
+                    i <= folders.size -> { c.folder = folders[i - 1].id; folders[i - 1].open = true; save(); saveFolders(); refreshChatList() }
+                    else -> newFolderPopup { f -> c.folder = f.id; save(); refreshChatList() }
+                }
+            }.setNegativeButton("Cancel", null).show()
+    }
+
+    private fun folderMenu(f: Folder) {
+        showRows(this, f.name.take(40), listOf(
+            MenuRow("Rename folder", R.drawable.ic_pencil) {
+                val e = editBox(f.name).apply { minLines = 1; maxLines = 1; setSingleLine(true); selectAll() }
+                Pal.dialog(this).setTitle("Rename folder").setView(e)
+                    .setPositiveButton("Save") { _, _ ->
+                        val n = e.text.toString().trim()
+                        if (n.isNotEmpty()) { f.name = n.take(40); saveFolders(); refreshChatList() }
+                    }.setNegativeButton("Cancel", null).show()
+            },
+            MenuRow("Delete folder", R.drawable.ic_trash) {
+                Pal.dialog(this).setTitle("Delete folder?").setMessage("\"${f.name}\" will be removed. The chats inside are kept.")
+                    .setPositiveButton("Delete") { _, _ ->
+                        chats.filter { it.folder == f.id }.forEach { it.folder = "" }
+                        folders.remove(f); save(); saveFolders(); refreshChatList()
+                    }.setNegativeButton("Cancel", null).show()
+            }
+        ))
+    }
+
+    // ---------- tools + side requests ----------
+    private fun showTools() {
+        drawer.closeDrawers()
+        showRows(this, "Tools", listOf(
+            MenuRow("Translator", R.drawable.ic_globe) {
+                TranslatorUi(this, prefs, speaker, speechIn, { p, c, d -> sideAsk(p, c, d) }, { act -> withMic(act) }).show()
+            }
+        ))
+    }
+
+    // a one-off request to the AI that is not part of the chat (used by the translator)
+    private fun sideAsk(prompt: String, onChunk: (String) -> Unit, onDone: (Boolean) -> Unit) {
+        val id = "sd-" + System.nanoTime()
+        val r = SideReq(onChunk, onDone)
+        val t = Runnable { sideEnd(id, false) }
+        r.timeout = t
+        side[id] = r
+        ui.postDelayed(t, 60000)
+        exec(JSONObject().put("id", id).put("type", "text")
+            .put("h", JSONArray().put(JSONObject().put("role", "user").put("content", prompt)).toString()))
+    }
+
+    private fun sideEnd(id: String, ok: Boolean) {
+        val r = side.remove(id) ?: return
+        r.timeout?.let { ui.removeCallbacks(it) }
+        r.onDone(ok)
+    }
 
     // ---------- bridge ----------
     // The generator runs in a child iframe of perchance.org/<name>; we reach it with postMessage.
@@ -577,6 +708,7 @@ class MainActivity : AppCompatActivity() {
     private fun mine(id: String) = busy && id == key() && activeMsg != null
 
     private fun onChunk(id: String, s: String) {
+        side[id]?.let { it.onChunk(s); return }
         if (id == sumId) { sumBuf.append(s); return }
         if (!mine(id)) return
         activeMsg!!.apply { text += s; loading = false }
@@ -586,6 +718,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun onDoneMsg(id: String) {
+        if (side.containsKey(id)) { sideEnd(id, true); return }
         if (id == sumId) { finishSummary(true); return }
         if (!mine(id)) return
         val m = activeMsg!!
@@ -607,6 +740,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun onErr(id: String, msg: String) {
+        if (side.containsKey(id)) { sideEnd(id, false); return }
         if (id == sumId) { finishSummary(false); return }
         if (!mine(id)) return
         val m = activeMsg!!
@@ -948,6 +1082,7 @@ class MainActivity : AppCompatActivity() {
         titleTv.text = if (cur.msgs.isEmpty()) "PerChat" else cur.title
         adapter.notifyDataSetChanged(); refreshChatList()
         updateSend()
+        list.post { updateJump() }
         if (follow) list.post { list.scrollBy(0, 100000) }
     }
 
@@ -1151,7 +1286,7 @@ class MainActivity : AppCompatActivity() {
                 m.put(JSONObject().put("u", x.user).put("t", x.text).put("pics", pics)
                     .put("fn", x.fileName ?: "").put("ft", x.fileText ?: "").put("ia", x.imgAttach?.let(mp) ?: ""))
             }
-            a.put(JSONObject().put("id", c.id).put("title", c.title).put("at", c.autoTitle).put("pin", c.pinned)
+            a.put(JSONObject().put("id", c.id).put("title", c.title).put("at", c.autoTitle).put("pin", c.pinned).put("fd", c.folder)
                 .put("sum", c.summary).put("sc", c.sumCount).put("m", m))
         }
         return a
@@ -1162,7 +1297,7 @@ class MainActivity : AppCompatActivity() {
         for (i in 0 until a.length()) {
             val o = a.getJSONObject(i)
             val c = Chat(o.getString("id"), o.getString("title"))
-            c.autoTitle = o.optBoolean("at", false); c.pinned = o.optBoolean("pin", false)
+            c.autoTitle = o.optBoolean("at", false); c.pinned = o.optBoolean("pin", false); c.folder = o.optString("fd", "")
             c.summary = o.optString("sum", ""); c.sumCount = o.optInt("sc", 0)
             val m = o.getJSONArray("m")
             for (j in 0 until m.length()) {
@@ -1190,6 +1325,120 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ---------- adapters ----------
+    // ---------- rich replies: text, code blocks, tables, formulas ----------
+    private fun renderBody(box: LinearLayout, st: String) {
+        val segs = Rich.split(st)
+        segs.forEachIndexed { i, sg ->
+            val kind = "k${sg.kind}"
+            var v = box.getChildAt(i)
+            if (v == null || v.tag != kind) {
+                val nv = newSegView(sg.kind)
+                nv.tag = kind
+                if (v != null) box.removeViewAt(i)
+                box.addView(nv, i)
+                v = nv
+            }
+            updateSeg(v, sg)
+        }
+        while (box.childCount > segs.size) box.removeViewAt(box.childCount - 1)
+    }
+
+    private fun newSegView(kind: Int): View = when (kind) {
+        Rich.CODE -> LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8); bottomMargin = dp(8) }
+            val head = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(14), dp(2), dp(4), 0) }
+            head.addView(TextView(context).apply { textSize = 12f }, LinearLayout.LayoutParams(0, -2, 1f))
+            head.addView(ImageButton(context).apply {
+                setImageResource(R.drawable.ic_copy); scaleType = ImageView.ScaleType.FIT_CENTER
+                setPadding(dp(9), dp(9), dp(9), dp(9)); setBackgroundColor(Color.TRANSPARENT); contentDescription = "Copy code"
+            }, LinearLayout.LayoutParams(dp(38), dp(38)))
+            addView(head)
+            addView(HorizontalScrollView(context).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(TextView(context).apply { typeface = Typeface.MONOSPACE; setTextIsSelectable(true); setPadding(dp(14), dp(2), dp(14), dp(12)) })
+            })
+        }
+        Rich.TABLE -> HorizontalScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8); bottomMargin = dp(8) }
+        }
+        Rich.MATH -> HorizontalScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8); bottomMargin = dp(8) }
+            isHorizontalScrollBarEnabled = false
+            addView(TextView(context).apply {
+                typeface = Typeface.create(Typeface.SERIF, Typeface.ITALIC); setTextIsSelectable(true)
+                gravity = Gravity.CENTER; setPadding(dp(18), dp(12), dp(18), dp(12))
+            })
+        }
+        else -> TextView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) }
+            setTextIsSelectable(true); setLineSpacing(0f, 1.2f)
+        }
+    }
+
+    private fun updateSeg(v: View, sg: Rich.Seg) {
+        val key = sg.text + "|" + Pal.id + "|" + Pal.scale
+        when (sg.kind) {
+            Rich.CODE -> {
+                val box = v as LinearLayout
+                box.background = Pal.round(Pal.mix(Pal.text, Pal.bg, 0.07f), 12, Pal.stroke, 1)
+                val head = box.getChildAt(0) as LinearLayout
+                (head.getChildAt(0) as TextView).apply { text = sg.lang.ifBlank { "code" }; setTextColor(Pal.dim) }
+                (head.getChildAt(1) as ImageButton).apply {
+                    imageTintList = ColorStateList.valueOf(Pal.dim)
+                    setOnClickListener {
+                        copy(sg.text); setImageResource(R.drawable.ic_check)
+                        postDelayed({ setImageResource(R.drawable.ic_copy) }, 1500)
+                    }
+                }
+                val code = (box.getChildAt(1) as HorizontalScrollView).getChildAt(0) as TextView
+                code.textSize = 13f * Pal.scale; code.setTextColor(Pal.text)
+                if (code.getTag(R.id.seg_src) != key) { code.text = Highlight.apply(sg.text); code.setTag(R.id.seg_src, key) }
+            }
+            Rich.TABLE -> {
+                val tk = sg.rows.toString() + "|" + Pal.id + "|" + Pal.scale
+                if (v.getTag(R.id.seg_src) != tk) { buildTable(v as HorizontalScrollView, sg.rows); v.setTag(R.id.seg_src, tk) }
+            }
+            Rich.MATH -> {
+                v.background = Pal.round(Pal.bubble, 12)
+                val tv = (v as HorizontalScrollView).getChildAt(0) as TextView
+                tv.text = sg.text; tv.textSize = 18f * Pal.scale; tv.setTextColor(Pal.text)
+            }
+            else -> {
+                val tv = v as TextView
+                tv.textSize = 16f * Pal.scale; tv.setTextColor(Pal.text); tv.setLinkTextColor(Pal.accent)
+                if (tv.getTag(R.id.seg_src) != key) { md.setMarkdown(tv, sg.text); tv.setTag(R.id.seg_src, key) }
+            }
+        }
+    }
+
+    private fun buildTable(h: HorizontalScrollView, rows: List<List<String>>) {
+        h.removeAllViews()
+        h.background = Pal.round(Pal.stroke, 10)
+        h.clipToOutline = true
+        h.outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, o: Outline) { o.setRoundRect(0, 0, view.width, view.height, dp(10).toFloat()) }
+        }
+        val tl = TableLayout(this)
+        val cols = rows.maxOf { it.size }
+        val gap = maxOf(1, dp(1))
+        rows.forEachIndexed { ri, r ->
+            val tr = TableRow(this)
+            for (ci in 0 until cols) {
+                val tv = TextView(this).apply {
+                    textSize = 14f * Pal.scale; setTextColor(Pal.text)
+                    setPadding(dp(12), dp(8), dp(12), dp(8)); maxWidth = dp(260); minWidth = dp(70)
+                    setBackgroundColor(if (ri == 0) Pal.bubble else Pal.surface)
+                    if (ri == 0) typeface = Typeface.DEFAULT_BOLD
+                }
+                md.setMarkdown(tv, r.getOrNull(ci) ?: "")
+                tr.addView(tv, TableRow.LayoutParams(-2, -2).apply { setMargins(gap, gap, gap, gap) })
+            }
+            tl.addView(tr)
+        }
+        h.addView(tl)
+    }
+
     private fun bindBtn(v: View, id: Int, show: Boolean, click: () -> Unit) {
         v.findViewById<View>(id).apply { visibility = if (show) View.VISIBLE else View.GONE; setOnClickListener { click() } }
     }
@@ -1250,14 +1499,17 @@ class MainActivity : AppCompatActivity() {
                 return
             }
             val st = shown(m.text)
+            val blocks = v.findViewById<LinearLayout>(R.id.blocks)
             if (st.isBlank()) {
+                blocks.visibility = View.GONE; blocks.removeAllViews()
                 if (m.loading && m.pics.isEmpty()) {
                     t.visibility = View.VISIBLE; t.alpha = .6f
                     t.text = if (!ready) "Connecting to Perchance…" else "Thinking…"
                 } else t.visibility = View.GONE
             } else {
-                t.visibility = View.VISIBLE; t.alpha = 1f
-                md.setMarkdown(t, st)
+                t.visibility = View.GONE
+                blocks.visibility = View.VISIBLE
+                renderBody(blocks, st)
             }
 
             val box = v.findViewById<LinearLayout>(R.id.imgs)
@@ -1281,22 +1533,36 @@ class MainActivity : AppCompatActivity() {
     }
 
     inner class ChatListAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
-        override fun getItemCount() = chatItems.size
+        override fun getItemCount() = rows.size
+        override fun getItemViewType(position: Int) = if (rows[position] is LRow.Head) 0 else 1
         override fun onCreateViewHolder(parent: ViewGroup, type: Int): RecyclerView.ViewHolder =
-            object : RecyclerView.ViewHolder(LayoutInflater.from(parent.context).inflate(R.layout.item_chat, parent, false)) {}
+            object : RecyclerView.ViewHolder(LayoutInflater.from(parent.context).inflate(if (type == 0) R.layout.item_folder else R.layout.item_chat, parent, false)) {}
         override fun onBindViewHolder(h: RecyclerView.ViewHolder, p: Int) {
-            val c = chatItems[p]; val v = h.itemView
+            val v = h.itemView
             Pal.apply(v)
-            v.findViewById<ImageButton>(R.id.cpin).apply {
-                imageTintList = ColorStateList.valueOf(if (c.pinned) Pal.accent else Pal.dim)
-                contentDescription = if (c.pinned) "Unpin chat" else "Pin chat"
-                setOnClickListener { c.pinned = !c.pinned; save(); refreshChatList() }
+            when (val r = rows[p]) {
+                is LRow.Head -> {
+                    val f = r.f
+                    v.findViewById<TextView>(R.id.fname).text = f.name
+                    v.findViewById<TextView>(R.id.fcount).text = r.count.toString()
+                    v.findViewById<ImageView>(R.id.fchev).setImageResource(if (f.open) R.drawable.ic_chev_d else R.drawable.ic_chev_r)
+                    v.setOnClickListener { f.open = !f.open; saveFolders(); refreshChatList() }
+                    v.findViewById<View>(R.id.fmore).setOnClickListener { folderMenu(f) }
+                }
+                is LRow.Item -> {
+                    val c = r.c
+                    v.setPaddingRelative(dp(if (r.indent) 44 else 24), 0, dp(8), 0)
+                    v.findViewById<ImageButton>(R.id.cpin).apply {
+                        imageTintList = ColorStateList.valueOf(if (c.pinned) Pal.accent else Pal.dim)
+                        contentDescription = if (c.pinned) "Unpin chat" else "Pin chat"
+                        setOnClickListener { c.pinned = !c.pinned; save(); refreshChatList() }
+                    }
+                    v.isActivated = c === cur
+                    v.findViewById<TextView>(R.id.ct).apply { text = c.title; textSize = 15f * minOf(Pal.scale, 1.15f) }
+                    v.setOnClickListener { openChat(c) }
+                    v.findViewById<View>(R.id.cmore).setOnClickListener { chatMenu(c) }
+                }
             }
-            v.isActivated = c === cur
-            v.findViewById<TextView>(R.id.ct).text = c.title
-            v.setOnClickListener { openChat(c) }
-            v.findViewById<View>(R.id.crename).setOnClickListener { renameChat(c) }
-            v.findViewById<View>(R.id.cdel).setOnClickListener { deleteChat(c) }
         }
     }
 }

@@ -183,6 +183,7 @@ class Speaker(private val ctx: Context, private val prefs: SharedPreferences, pr
 
     // speech session (main thread): begin() -> add()* -> close()
     private var neuralMode: String? = null
+    private var sessionLang: Locale? = null
     private var sNext = 0
     private var sDone = 0
     private var sClosed = false
@@ -199,15 +200,16 @@ class Speaker(private val ctx: Context, private val prefs: SharedPreferences, pr
     private fun sid(): Int = prefs.getInt("tts_sid", 0)
 
     /** Speaks a finished text. */
-    fun speak(text: String, end: () -> Unit) { begin(end); add(text); close() }
+    fun speak(text: String, lang: Locale? = null, end: () -> Unit) { begin(lang, end); add(text); close() }
 
     /** Starts a session. Text can then be fed piece by piece with add() while it is still being written. */
-    fun begin(end: () -> Unit) {
+    fun begin(lang: Locale? = null, end: () -> Unit) {
         stop()
         val my = gen
+        sessionLang = lang
         onEnd = end
         sNext = 0; sDone = 0; sClosed = false; sysUp = false; backlog.clear()
-        val m = mode()
+        val m = if (lang != null) "system" else mode()
         var dirName: String? = null
         if (m.startsWith("model:")) {
             val d = m.removePrefix("model:")
@@ -325,6 +327,8 @@ class Speaker(private val ctx: Context, private val prefs: SharedPreferences, pr
     private fun configureSys(t: TextToSpeech) {
         t.setSpeechRate(speed())
         t.setPitch(1f)
+        val sl = sessionLang
+        if (sl != null) { try { t.setLanguage(sl) } catch (_: Exception) {}; return }
         val vn = prefs.getString("sys_voice", "") ?: ""
         val v = if (vn.isNotEmpty()) t.voices?.firstOrNull { it.name == vn } else null
         try {
@@ -461,23 +465,8 @@ class Speaker(private val ctx: Context, private val prefs: SharedPreferences, pr
    Voice settings screens (plain dialogs, phone friendly)
 --------------------------------------------------------------------------- */
 class VoiceUi(private val a: AppCompatActivity, private val sp: Speaker, private val prefs: SharedPreferences) {
-    private class Row(val label: String, val icon: Int, val act: () -> Unit)
 
-    private fun rowsDialog(title: String, rows: List<Row>, negative: String, onNeg: () -> Unit) {
-        val adapter = object : ArrayAdapter<Row>(a, android.R.layout.simple_list_item_1, rows) {
-            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                val tv = super.getView(position, convertView, parent) as TextView
-                tv.text = rows[position].label
-                tv.setTextColor(Pal.text)
-                tv.setCompoundDrawablesRelativeWithIntrinsicBounds(rows[position].icon, 0, 0, 0)
-                tv.compoundDrawablePadding = dp(16)
-                tv.compoundDrawableTintList = ColorStateList.valueOf(Pal.dim)
-                return tv
-            }
-        }
-        Pal.dialog(a).setTitle(title).setAdapter(adapter) { _, i -> rows[i].act() }
-            .setNegativeButton(negative) { _, _ -> onNeg() }.show()
-    }
+    private fun rowsDialog(title: String, rows: List<MenuRow>, negative: String, onNeg: () -> Unit) = showRows(a, title, rows, negative, onNeg)
 
     private fun dp(v: Int) = (v * a.resources.displayMetrics.density).toInt()
     private fun toast(m: String) = Toast.makeText(a, m, Toast.LENGTH_LONG).show()
@@ -486,21 +475,21 @@ class VoiceUi(private val a: AppCompatActivity, private val sp: Speaker, private
     private fun test() = sp.speak("Hi! This is how I sound.") {}
 
     fun show() {
-        val rows = mutableListOf<Row>()
+        val rows = mutableListOf<MenuRow>()
         val cur = if (isModel()) Voices.label(File(Voices.root(a), modelDir())) else "Android system voice"
-        rows.add(Row("Voice engine:  $cur", R.drawable.ic_voice) { pickEngine() })
-        if (isModel()) rows.add(Row("Speaker / voice…", R.drawable.ic_person) { pickSpeaker() })
+        rows.add(MenuRow("Voice engine:  $cur", R.drawable.ic_voice) { pickEngine() })
+        if (isModel()) rows.add(MenuRow("Speaker / voice…", R.drawable.ic_person) { pickSpeaker() })
         else {
-            rows.add(Row("System voice…", R.drawable.ic_person) { pickSystemVoice() })
-            rows.add(Row("System speech engine…", R.drawable.ic_tune) { pickSystemEngine() })
+            rows.add(MenuRow("System voice…", R.drawable.ic_person) { pickSystemVoice() })
+            rows.add(MenuRow("System speech engine…", R.drawable.ic_tune) { pickSystemEngine() })
         }
-        rows.add(Row("Speed:  ${"%.2f".format(sp.speed())}×", R.drawable.ic_speed) { pickSpeed() })
-        rows.add(Row("Read replies aloud automatically:  " + (if (prefs.getBoolean("tts_auto", false)) "ON" else "OFF"), R.drawable.ic_volume) {
+        rows.add(MenuRow("Speed:  ${"%.2f".format(sp.speed())}×", R.drawable.ic_speed) { pickSpeed() })
+        rows.add(MenuRow("Read replies aloud automatically:  " + (if (prefs.getBoolean("tts_auto", false)) "ON" else "OFF"), R.drawable.ic_volume) {
             prefs.edit().putBoolean("tts_auto", !prefs.getBoolean("tts_auto", false)).apply(); show()
         })
-        rows.add(Row("Download natural voices…", R.drawable.ic_download) { showCatalog() })
-        rows.add(Row("Android text-to-speech settings", R.drawable.ic_tune) { openAndroidSettings() })
-        rows.add(Row("Test voice", R.drawable.ic_play) { test() })
+        rows.add(MenuRow("Download natural voices…", R.drawable.ic_download) { showCatalog() })
+        rows.add(MenuRow("Android text-to-speech settings", R.drawable.ic_tune) { openAndroidSettings() })
+        rows.add(MenuRow("Test voice", R.drawable.ic_play) { test() })
         rowsDialog("Voice", rows, "Close") {}
     }
 
@@ -607,17 +596,17 @@ class VoiceUi(private val a: AppCompatActivity, private val sp: Speaker, private
     /* ---------- downloads ---------- */
     private fun showCatalog() {
         val installed = Voices.installed(a)
-        val rows = mutableListOf<Row>()
+        val rows = mutableListOf<MenuRow>()
         Voices.catalog.forEach { m ->
             val have = installed.any { it.name == m.id }
-            rows.add(Row(m.name + "\n" + m.desc + " · " + m.mb + " MB" + (if (have) "  ·  installed (tap to delete)" else ""), if (have) R.drawable.ic_check else R.drawable.ic_download) {
+            rows.add(MenuRow(m.name + "\n" + m.desc + " · " + m.mb + " MB" + (if (have) "  ·  installed (tap to delete)" else ""), if (have) R.drawable.ic_check else R.drawable.ic_download) {
                 if (have) confirmDelete(m.id, m.name) else startDownload(m.url, m.id, m.name)
             })
         }
         installed.filter { d -> Voices.catalog.none { it.id == d.name } }.forEach { d ->
-            rows.add(Row("${d.name}\ncustom  ·  installed (tap to delete)", R.drawable.ic_check) { confirmDelete(d.name, d.name) })
+            rows.add(MenuRow("${d.name}\ncustom  ·  installed (tap to delete)", R.drawable.ic_check) { confirmDelete(d.name, d.name) })
         }
-        rows.add(Row("Add from link (.tar.bz2)…", R.drawable.ic_add) { askLink() })
+        rows.add(MenuRow("Add from link (.tar.bz2)…", R.drawable.ic_add) { askLink() })
         rowsDialog("Natural offline voices", rows, "Back") { show() }
     }
 

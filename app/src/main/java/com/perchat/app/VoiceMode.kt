@@ -41,7 +41,7 @@ class SpeechInput(private val ctx: Context) {
 
     fun available() = SpeechRecognizer.isRecognitionAvailable(ctx)
 
-    fun start(l: Listener) {
+    fun start(l: Listener, lang: String? = null) {
         stop()
         val r = SpeechRecognizer.createSpeechRecognizer(ctx)
         rec = r
@@ -81,6 +81,7 @@ class SpeechInput(private val ctx: Context) {
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, ctx.packageName)
+            if (lang != null) { putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang); putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, lang) }
         })
     }
 

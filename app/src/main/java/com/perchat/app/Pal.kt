@@ -140,30 +140,19 @@ object Pal {
             "d:chip" -> v.background = chip()
             "d:row" -> v.background = row()
             "d:send" -> v.background = oval(text)
+            "d:fab" -> v.background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(surface); setStroke(maxOf(1, density.toInt()), stroke) }
         }
         if (v is ViewGroup) for (i in 0 until v.childCount) apply(v.getChildAt(i))
     }
 
-    fun dialog(a: AppCompatActivity) = AlertDialog.Builder(a, if (light) R.style.DlgLight else R.style.DlgDark)
+    fun dialog(a: AppCompatActivity) = Pop(a)
 }
 
 class MenuRow(val label: String, val icon: Int, val act: () -> Unit)
 
-/** A dialog listing rows that each have an icon. */
+/** A popup listing rows that each have an icon. */
 fun showRows(a: AppCompatActivity, title: String, rows: List<MenuRow>, negative: String = "Close", onNeg: () -> Unit = {}) {
-    val adapter = object : ArrayAdapter<MenuRow>(a, android.R.layout.simple_list_item_1, rows) {
-        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-            val tv = super.getView(position, convertView, parent) as TextView
-            tv.text = rows[position].label
-            tv.setTextColor(Pal.text)
-            tv.setCompoundDrawablesRelativeWithIntrinsicBounds(rows[position].icon, 0, 0, 0)
-            tv.compoundDrawablePadding = Pal.dp(16)
-            tv.compoundDrawableTintList = ColorStateList.valueOf(Pal.dim)
-            return tv
-        }
-    }
-    Pal.dialog(a).setTitle(title).setAdapter(adapter) { _, i -> rows[i].act() }
-        .setNegativeButton(negative) { _, _ -> onNeg() }.show()
+    Pop(a).setTitle(title).setRows(rows).setNegativeButton(negative) { _, _ -> onNeg() }.show()
 }
 
 /** Theme picker, custom theme editor, colour picker and text size. */
