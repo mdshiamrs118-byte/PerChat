@@ -180,6 +180,24 @@ class Speaker(private val ctx: Context, private val prefs: SharedPreferences, pr
     private var neuralDir: String? = null
     private var onEnd: (() -> Unit)? = null
     var onError: (String) -> Unit = {}
+    /** Called (on the UI thread) when a queued piece of text starts being spoken, and when the queue runs dry. */
+    var onSegment: ((Int) -> Unit)? = null
+    var onDrained: (() -> Unit)? = null
+
+    // loudness of what is being played, for the orb animation (downloaded voices only)
+    private val env = java.util.Collections.synchronizedList(ArrayList<Float>())
+    private var envAcc = 0.0
+    private var envN = 0
+    @Volatile private var envWin = 1
+
+    fun outLevel(): Float {
+        if (neuralMode == null) return 0f
+        return try {
+            val t = track ?: return 0f
+            val v = env.getOrNull(t.playbackHeadPosition / envWin) ?: return 0f
+            (v * 6f).coerceIn(0f, 1f)
+        } catch (_: Exception) { 0f }
+    }
 
     // speech session (main thread): begin() -> add()* -> close()
     private var neuralMode: String? = null
@@ -229,8 +247,13 @@ class Speaker(private val ctx: Context, private val prefs: SharedPreferences, pr
                 if (my != gen) return@withSys
                 configureSys(t)
                 t.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(id: String?) {}
-                    override fun onDone(id: String?) { ui.post { if (my == gen) { sDone++; checkEnd(my) } } }
+                    override fun onStart(id: String?) {
+                        val idx = id?.substringAfterLast('-')?.toIntOrNull() ?: return
+                        ui.post { if (my == gen) onSegment?.invoke(idx) }
+                    }
+                    override fun onDone(id: String?) {
+                        ui.post { if (my == gen) { sDone++; checkEnd(my); if (!sClosed && sDone >= sNext) onDrained?.invoke() } }
+                    }
                     @Deprecated("Deprecated in Java")
                     override fun onError(id: String?) { fail(my, "Speech error") }
                     override fun onError(id: String?, code: Int) { fail(my, "Speech error ($code)") }
@@ -248,7 +271,7 @@ class Speaker(private val ctx: Context, private val prefs: SharedPreferences, pr
             val i = sNext++
             val d = neuralMode
             val t = sys
-            if (d != null) neuralSegment(d, p, my)
+            if (d != null) neuralSegment(d, p, my, i)
             else if (sysUp && t != null) t.speak(p, TextToSpeech.QUEUE_ADD, null, "pc-$my-$i")
             else backlog.add(Pair(i, p))
         }
@@ -413,7 +436,7 @@ class Speaker(private val ctx: Context, private val prefs: SharedPreferences, pr
     }
 
     // generates one piece of text and streams it into the session's shared AudioTrack
-    private fun neuralSegment(dirName: String, text: String, my: Int) {
+    private fun neuralSegment(dirName: String, text: String, my: Int, idx: Int) {
         exec.execute {
             try {
                 cleanupStale(my)
@@ -424,13 +447,27 @@ class Speaker(private val ctx: Context, private val prefs: SharedPreferences, pr
                 if (at == null) {
                     at = newTrack(tts.sampleRate())
                     nTrack = at; nGen = my; nFrames = 0L; track = at
+                    env.clear(); envAcc = 0.0; envN = 0; envWin = maxOf(1, tts.sampleRate() / 20)
                     at.play()
                 }
                 val player = at
+                val rate = tts.sampleRate()
+                // this piece starts after whatever audio is still buffered
+                val buffered = (nFrames - player.playbackHeadPosition.toLong()).coerceAtLeast(0L) * 1000L / rate
+                ui.postDelayed({ if (my == gen) onSegment?.invoke(idx) }, buffered)
                 tts.generateWithCallback(text = text, sid = sid(), speed = speed()) { samples ->
                     if (my != gen) 0
-                    else { player.write(samples, 0, samples.size, AudioTrack.WRITE_BLOCKING); nFrames += samples.size; 1 }
+                    else {
+                        player.write(samples, 0, samples.size, AudioTrack.WRITE_BLOCKING); nFrames += samples.size
+                        for (x in samples) {
+                            envAcc += (x * x).toDouble(); envN++
+                            if (envN >= envWin) { env.add(Math.sqrt(envAcc / envN).toFloat()); envAcc = 0.0; envN = 0 }
+                        }
+                        1
+                    }
                 }
+                val remaining = (nFrames - player.playbackHeadPosition.toLong()).coerceAtLeast(0L) * 1000L / rate + 200
+                ui.postDelayed({ if (my == gen && !sClosed && sNext - 1 == idx) onDrained?.invoke() }, remaining)
             } catch (e: Throwable) {
                 fail(my, "Voice error: ${e.message}")
             }

@@ -6,6 +6,7 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
     <uses-permission android:name="android.permission.WAKE_LOCK"/>
     <uses-permission android:name="android.permission.WRITE_SETTINGS"/>
@@ -16,11 +17,7 @@
         <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent>
     </queries>
     <application android:label="PerChat" android:icon="@mipmap/ic_launcher" android:theme="@style/AppTheme" android:allowBackup="true">
-        <activity android:name=".AssistActivity" android:exported="false" android:theme="@style/AssistTheme"
-            android:taskAffinity="" android:excludeFromRecents="true" android:launchMode="singleInstance"
-            android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout"
-            android:windowSoftInputMode="adjustResize"/>
-        <service android:name=".AssistTile" android:exported="true" android:label="Talk to PerChat" android:icon="@drawable/ic_voice"
+        <service android:name=".AssistTile" android:exported="true" android:label="Live chat" android:icon="@drawable/ic_voice"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter><action android:name="android.service.quicksettings.action.QS_TILE"/></intent-filter>
         </service>
@@ -28,7 +25,7 @@
         <receiver android:name=".BootReceiver" android:exported="true">
             <intent-filter><action android:name="android.intent.action.BOOT_COMPLETED"/></intent-filter>
         </receiver>
-        <service android:name=".KeepAliveService" android:exported="false" android:foregroundServiceType="specialUse">
+        <service android:name=".KeepAliveService" android:exported="false" android:foregroundServiceType="specialUse|microphone">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Keeps the AI assistant and its reminders running in the background"/>
         </service>
         <service android:name=".PerChatAccessibility" android:exported="true" android:label="PerChat phone control"

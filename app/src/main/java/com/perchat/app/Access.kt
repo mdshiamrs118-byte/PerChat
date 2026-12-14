@@ -1,6 +1,10 @@
 package com.perchat.app
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.content.Intent
+import android.graphics.Path
+import android.graphics.Rect
 import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -72,8 +76,49 @@ class PerChatAccessibility : AccessibilityService() {
             }
             node = find(root)
         }
-        return clickableParent(node)?.performAction(AccessibilityNodeInfo.ACTION_CLICK) ?: false
+        if (clickableParent(node)?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true) return true
+        // the app ignored the click: press the middle of the element with a real touch instead
+        val r = Rect()
+        node?.getBoundsInScreen(r)
+        return if (node != null && !r.isEmpty) tap(r.exactCenterX(), r.exactCenterY()) else false
     }
+
+    /** Finger swipe. [dir] is the direction the finger moves: "up" scrolls a page further down. */
+    fun swipe(dir: String): Boolean {
+        val dm = resources.displayMetrics
+        val w = dm.widthPixels.toFloat(); val h = dm.heightPixels.toFloat()
+        val p = Path()
+        when (dir.lowercase().trim()) {
+            "up" -> { p.moveTo(w * 0.5f, h * 0.74f); p.lineTo(w * 0.5f, h * 0.26f) }
+            "down" -> { p.moveTo(w * 0.5f, h * 0.26f); p.lineTo(w * 0.5f, h * 0.74f) }
+            "left" -> { p.moveTo(w * 0.85f, h * 0.5f); p.lineTo(w * 0.15f, h * 0.5f) }
+            "right" -> { p.moveTo(w * 0.15f, h * 0.5f); p.lineTo(w * 0.85f, h * 0.5f) }
+            else -> return false
+        }
+        return gesture(p, 380)
+    }
+
+    fun tap(x: Float, y: Float, long: Boolean = false): Boolean {
+        val p = Path(); p.moveTo(x, y); p.lineTo(x + 1f, y + 1f)
+        return gesture(p, if (long) 700 else 60)
+    }
+
+    /** "x%,y%" or "x,y" in pixels */
+    fun tapAt(arg: String, long: Boolean = false): Boolean {
+        val m = Regex("""(\d+(?:\.\d+)?)\s*(%?)\s*[, ]\s*(\d+(?:\.\d+)?)\s*(%?)""").find(arg) ?: return false
+        val dm = resources.displayMetrics
+        val x = m.groupValues[1].toFloat().let { if (m.groupValues[2] == "%") it / 100f * dm.widthPixels else it }
+        val y = m.groupValues[3].toFloat().let { if (m.groupValues[4] == "%") it / 100f * dm.heightPixels else it }
+        return tap(x, y, long)
+    }
+
+    private fun gesture(p: Path, ms: Long): Boolean = try {
+        dispatchGesture(GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(p, 0, ms)).build(), null, null)
+    } catch (_: Exception) { false }
+
+    fun foregroundPackage(): String? = rootInActiveWindow?.packageName?.toString()
+
+    fun launch(i: Intent) { i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED); startActivity(i) }
 
     fun typeText(text: String): Boolean {
         val root = rootInActiveWindow ?: return false

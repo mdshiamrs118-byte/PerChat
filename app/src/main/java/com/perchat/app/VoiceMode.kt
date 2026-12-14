@@ -98,6 +98,7 @@ class VoiceOrb(c: Context) : View(c) {
     companion object { const val IDLE = 0; const val LISTENING = 1; const val THINKING = 2; const val SPEAKING = 3 }
     var state = IDLE
     @Volatile var level = 0f
+    var muted = false
     private var shown = 0f
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND }
@@ -106,10 +107,10 @@ class VoiceOrb(c: Context) : View(c) {
 
     override fun onDraw(cv: Canvas) {
         val t = SystemClock.uptimeMillis() / 1000f
-        val target = when (state) {
+        val target = if (muted) 0.03f else when (state) {
             LISTENING -> level
             THINKING -> 0.16f + 0.07f * sin(t * 3f)
-            SPEAKING -> 0.30f + 0.32f * abs(sin(t * 4.1f) * sin(t * 1.9f + 1f))
+            SPEAKING -> if (level > 0.03f) 0.25f + 0.7f * level else 0.30f + 0.32f * abs(sin(t * 4.1f) * sin(t * 1.9f + 1f))
             else -> 0.05f
         }
         shown += (target - shown) * 0.22f
@@ -125,7 +126,7 @@ class VoiceOrb(c: Context) : View(c) {
         }
         paint.shader = null
         paint.color = Color.WHITE
-        paint.alpha = 238
+        paint.alpha = if (muted) 110 else 238
         cv.drawCircle(cx, cy, base * (0.8f + shown * 0.4f), paint)
         if (state == THINKING) {
             ring.strokeWidth = base * 0.09f
@@ -138,12 +139,13 @@ class VoiceOrb(c: Context) : View(c) {
     }
 }
 
-/** Where a live conversation is shown: the in-app screen or the floating assistant over other apps. */
+/** Where a live conversation is shown: the in-app screen or the floating bubble over other apps. */
 interface ConvoSurface {
     val orbState: Int
     fun set(state: Int, text: String? = null)
-    fun setText(t: String)
+    fun setCaption(you: String, ai: String)
     fun level(l: Float)
+    fun setMuted(m: Boolean)
     fun confirm(title: String, msg: String, cb: (Boolean) -> Unit)
     fun minimize()
     fun dismiss()
@@ -152,8 +154,11 @@ interface ConvoSurface {
 /** Full-screen conversation overlay: orb, status text and live transcript. */
 class ConvoUi(private val a: AppCompatActivity, private val onClose: () -> Unit, private val onTap: () -> Unit) : ConvoSurface {
     val orb = VoiceOrb(a)
+    private var capView: MaxHeightScroll? = null
     private val status = TextView(a)
     private val transcript = TextView(a)
+    private var muted = false
+    private var lastState = VoiceOrb.IDLE
     private val dlg = Dialog(a, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
 
     init {
@@ -161,12 +166,14 @@ class ConvoUi(private val a: AppCompatActivity, private val onClose: () -> Unit,
         root.addView(orb, FrameLayout.LayoutParams(-1, -1))
         orb.setOnClickListener { onTap() }
         status.apply { textSize = 20f; setTextColor(Pal.text); gravity = Gravity.CENTER; typeface = android.graphics.Typeface.DEFAULT_BOLD }
-        transcript.apply { textSize = 17f; setTextColor(Pal.dim); gravity = Gravity.CENTER; maxLines = 6; setPadding(Pal.dp(28), 0, Pal.dp(28), 0) }
+        transcript.apply { textSize = 17f; setTextColor(Pal.text); gravity = Gravity.START; setLineSpacing(0f, 1.15f) }
+        val capScroll = MaxHeightScroll(a, Pal.dp(170)).apply { isVerticalScrollBarEnabled = false; setPadding(Pal.dp(28), 0, Pal.dp(28), 0); addView(transcript) }
+        capView = capScroll
         val top = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL; setPadding(0, Pal.dp(96), 0, 0) }
         top.addView(status)
         root.addView(top, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
         val bottom = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL; setPadding(0, 0, 0, Pal.dp(48)) }
-        bottom.addView(transcript, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = Pal.dp(28) })
+        bottom.addView(capScroll, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = Pal.dp(28) })
         bottom.addView(ImageButton(a).apply {
             setImageResource(R.drawable.ic_close); imageTintList = ColorStateList.valueOf(Pal.text)
             background = Pal.oval(Pal.bubble); setPadding(Pal.dp(18), Pal.dp(18), Pal.dp(18), Pal.dp(18))
@@ -189,15 +196,20 @@ class ConvoUi(private val a: AppCompatActivity, private val onClose: () -> Unit,
     }
 
     override fun set(state: Int, text: String?) {
+        lastState = state
         orb.state = state
-        status.text = when (state) {
+        status.text = if (muted && state != VoiceOrb.SPEAKING && state != VoiceOrb.THINKING) "Mic is off. Tap the orb to turn it on" else when (state) {
             VoiceOrb.LISTENING -> "Listening…"
             VoiceOrb.THINKING -> "Thinking…"
             VoiceOrb.SPEAKING -> "Speaking…"
             else -> "Tap the orb to talk"
         }
-        if (text != null) transcript.text = text
     }
 
-    override fun setText(t: String) { transcript.text = t }
+    override fun setMuted(m: Boolean) { muted = m; orb.muted = m; set(if (m && lastState == VoiceOrb.LISTENING) VoiceOrb.IDLE else lastState) }
+
+    override fun setCaption(you: String, ai: String) {
+        transcript.text = captionText(you, ai)
+        capView?.post { capView?.smoothScrollTo(0, transcript.bottom) }
+    }
 }
