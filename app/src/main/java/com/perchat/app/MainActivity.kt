@@ -93,7 +93,9 @@ class MainActivity : AppCompatActivity() {
     private val side = HashMap<String, SideReq>()
     private var convoOn = false
     private var convoFails = 0
-    private var convoUi: ConvoUi? = null
+    private var surface: ConvoSurface? = null
+    private var endAfterSpeech = false
+    private var typedTurn = false
     private var micAction: (() -> Unit)? = null
     private val micPerm = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
         if (ok) { micAction?.invoke() } else toast("Microphone permission is needed for voice input")
@@ -128,7 +130,7 @@ class MainActivity : AppCompatActivity() {
     private val sizeRe = Regex("""^\s*(portrait|landscape|square)\s*[|:;,\-–—]\s*(.*)$""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
     private val jsonRe = Regex("\"prompt\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"")
     private val loopKinds = setOf("SEARCH", "READ", "RUN", "RECALL", "SCREEN", "PHONE")
-    private val actionKinds = setOf("REMEMBER", "THEME", "TEXTSIZE", "OPEN", "TIMER", "ALARM", "REMIND", "CHECKIN", "SETTING")
+    private val actionKinds = setOf("REMEMBER", "THEME", "TEXTSIZE", "OPEN", "TIMER", "ALARM", "REMIND", "CHECKIN", "SETTING", "END")
     private val bmpCache = object : LruCache<String, Bitmap>(24 * 1024 * 1024) { override fun sizeOf(k: String, b: Bitmap) = b.byteCount }
     private fun bmpOf(p: String): Bitmap? = bmpCache.get(p) ?: BitmapFactory.decodeFile(p)?.also { bmpCache.put(p, it) }
     private val genQueue = ArrayDeque<Int>()
@@ -159,6 +161,7 @@ class MainActivity : AppCompatActivity() {
         (if (webOn()) " INTERNET: you can use the internet. Today is " + java.text.SimpleDateFormat("EEEE, MMMM d, yyyy", java.util.Locale.US).format(java.util.Date()) + ". " +
             "For news, current events, prices, weather, sports, recent facts, anything you are unsure about, or when the user shares a link, do NOT guess. First write ONE short friendly sentence telling the user what you are about to do (vary it, e.g. 'Let me look that up.', 'Searching the web for that…', 'One sec, I'll check the latest.', 'Let me open that page.'), then on the next line put [[SEARCH: short search query]] (or [[READ: full https url]] to open one specific page). Write nothing else and never state facts before you have the results. " +
             "You will then receive the results and must write the final answer from them, naming the sites you used. Use web tags only when the internet is really needed, never for chit-chat, code, math or things you know well." else "") +
+        (if (convoOn) " VOICE MODE: the user is talking to you out loud and your reply is spoken. Answer in at most 2 short, natural sentences (about 40 words), like a friendly person in a conversation: no lists, no markdown, no emojis, no code blocks, no URLs. Give more detail only if the user explicitly asks for it. If the user says goodbye or wants to stop or end the conversation, reply with a very short farewell and add [[END: bye]]." else "") +
         (if (agentOn()) agentRules() else "") +
         (if (cur.autoTitle) " CHAT TITLE: also end your reply with [[TITLE: a 2 to 5 word title for this conversation]] on its own last line." else "") +
         (if (cur.summary.isNotBlank()) " MEMORY of the earlier part of this conversation (older messages are no longer shown, use this as background): " + cur.summary else "")
@@ -389,6 +392,7 @@ class MainActivity : AppCompatActivity() {
             override fun handleOnBackPressed() {
                 if (panel.layoutParams.width > 1) showPanel(false)
                 else if (drawer.isDrawerOpen(Gravity.START)) drawer.closeDrawers()
+                else if (prefs.getBoolean("keep_on", false) || prefs.getBoolean("bubble_on", false)) moveTaskToBack(true)
                 else { isEnabled = false; onBackPressedDispatcher.onBackPressed() }
             }
         })
@@ -411,16 +415,16 @@ class MainActivity : AppCompatActivity() {
         refresh()
         if (b == null) { handleShare(intent); handleTask(intent) }
         instance = java.lang.ref.WeakReference(this)
-        if (prefs.getBoolean("keep_on", false)) Keep.start(this)
+        Keep.refresh(this)
     }
 
-    override fun onResume() { super.onResume(); resumed = true }
-    override fun onPause() { resumed = false; super.onPause() }
+    override fun onResume() { super.onResume(); resumed = true; KeepAliveService.bubbleVisible(false) }
+    override fun onPause() { resumed = false; KeepAliveService.bubbleVisible(true); super.onPause() }
 
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); handleShare(intent); handleTask(intent) }
 
     override fun onStop() {
-        if (convoOn) endConvo()
+        if (convoOn && surface is ConvoUi) endConvo()
         if (speechIn.active) { speechIn.stop(); micOff() }
         super.onStop()
     }
@@ -477,7 +481,7 @@ class MainActivity : AppCompatActivity() {
             speechIn.start(object : SpeechInput.Listener {
                 override fun onLevel(l: Float) { micBtn.scaleX = 1f + l * 0.5f; micBtn.scaleY = 1f + l * 0.5f }
                 override fun onPartial(t: String) { input.setText(base + t); input.setSelection(input.text.length) }
-                override fun onFinal(t: String) { input.setText(base + t); input.setSelection(input.text.length); micOff() }
+                override fun onFinal(t: String) { input.setText(base + t); input.setSelection(input.text.length); micOff(); send(input.text.toString()) }
                 override fun onFail(noSpeech: Boolean, msg: String) { micOff(); if (!noSpeech && msg.isNotEmpty()) toast(msg) }
             })
         }
@@ -490,7 +494,7 @@ class MainActivity : AppCompatActivity() {
             if (!speechIn.available()) { toast("Speech recognition isn't available on this device"); return@withMic }
             speechIn.stop(); stopSpeaking(); micOff()
             convoOn = true; convoFails = 0
-            convoUi = ConvoUi(this, { endConvo() }, { convoTap() }).also { it.show() }
+            surface = ConvoUi(this, { endConvo() }, { convoTap() }).also { it.show() }
             convoListen()
         }
     }
@@ -500,28 +504,77 @@ class MainActivity : AppCompatActivity() {
         convoOn = false
         speechIn.stop()
         stopSpeaking()
-        convoUi?.dismiss(); convoUi = null
+        surface?.dismiss(); surface = null
+        endAfterSpeech = false; typedTurn = false
         updateSend()
     }
 
     private fun convoTap() {
-        val u = convoUi ?: return
-        when (u.orb.state) {
+        val u = surface ?: return
+        when (u.orbState) {
             VoiceOrb.SPEAKING -> { if (busy) stop() else stopSpeaking(); convoListen() }
             VoiceOrb.IDLE -> { convoFails = 0; convoListen() }
             else -> {}
         }
     }
 
+    private val endPhrases = setOf(
+        "stop", "stop listening", "stop it", "end", "end session", "end the session", "end conversation", "end the conversation", "end chat",
+        "that's all", "thats all", "that is all", "that's it", "thats it", "goodbye", "good bye", "bye", "bye bye", "exit", "close", "cancel",
+        "never mind", "nevermind", "we're done", "we are done", "i'm done", "im done", "thanks bye", "thank you bye", "okay bye", "ok bye",
+        "thank you goodbye", "thanks goodbye", "that will be all", "that'll be all"
+    )
+
+    private fun isEndPhrase(t: String): Boolean {
+        val n = t.lowercase().replace(Regex("[^a-z' ]"), " ").trim().replace(Regex("\\s+"), " ")
+        if (n.isEmpty()) return false
+        if (n in endPhrases) return true
+        val words = n.split(" ")
+        return words.size <= 4 && words.any { it == "bye" || it == "goodbye" }
+    }
+
+    // after a spoken reply: end, wait (typed turn) or listen again
+    private fun convoNext() {
+        when {
+            endAfterSpeech -> { endAfterSpeech = false; endConvo() }
+            typedTurn -> { typedTurn = false; surface?.set(VoiceOrb.IDLE) }
+            else -> convoListen()
+        }
+    }
+
+    // ---------- the floating assistant (AssistActivity) drives a conversation through these ----------
+    fun beginExternal(s: ConvoSurface): Boolean {
+        if (convoOn || busy || !speechIn.available()) return false
+        speechIn.stop(); stopSpeaking(); micOff()
+        convoOn = true; convoFails = 0; surface = s
+        newChat()
+        convoListen()
+        return true
+    }
+    fun endExternal() = endConvo()
+    fun tapExternal() = convoTap()
+    fun detachSurface() { convoOn = false; speechIn.stop(); surface = null; endAfterSpeech = false; typedTurn = false }
+    fun sendExternal(t: String) {
+        if (!convoOn || busy) return
+        speechIn.stop(); stopSpeaking()
+        typedTurn = true
+        surface?.set(VoiceOrb.THINKING)
+        send(t)
+    }
+
     private fun convoListen() {
         if (!convoOn || speechIn.active) return
-        val u = convoUi ?: return
+        val u = surface ?: return
         if (busy) { u.set(VoiceOrb.THINKING); return }
         u.set(VoiceOrb.LISTENING, "")
         speechIn.start(object : SpeechInput.Listener {
-            override fun onLevel(l: Float) { u.orb.level = l }
+            override fun onLevel(l: Float) { u.level(l) }
             override fun onPartial(t: String) { u.setText(t) }
-            override fun onFinal(t: String) { convoFails = 0; u.setText(t); u.set(VoiceOrb.THINKING); send(t) }
+            override fun onFinal(t: String) {
+                convoFails = 0; u.setText(t)
+                if (isEndPhrase(t)) { endConvo(); speaker.speak("Goodbye!") {}; return }
+                u.set(VoiceOrb.THINKING); send(t)
+            }
             override fun onFail(noSpeech: Boolean, msg: String) {
                 if (!convoOn) return
                 if (noSpeech && ++convoFails < 3) convoListen()
@@ -715,6 +768,7 @@ class MainActivity : AppCompatActivity() {
                 prefs.edit().putBoolean("confirm_phone", !confirmOn()).apply()
                 toast(if (confirmOn()) "You'll be asked once per request" else "The AI can control the phone without asking")
             },
+            MenuRow("Voice bubble (talk from anywhere): " + onoff(prefs.getBoolean("bubble_on", false)), R.drawable.ic_voice) { toggleBubble() },
             MenuRow("Translator", R.drawable.ic_globe) {
                 TranslatorUi(this, prefs, speaker, speechIn, { p, c, d -> sideAsk(p, c, d) }, { act -> withMic(act) }).show()
             },
@@ -778,7 +832,7 @@ class MainActivity : AppCompatActivity() {
         if (!mine(id)) return
         activeMsg!!.apply { text += s; loading = false }
         feedSpeech(activeMsg!!, false)
-        if (convoOn) convoUi?.setText(shown(activeMsg!!.text).takeLast(260))
+        if (convoOn) surface?.setText(shown(activeMsg!!.text).takeLast(260))
         arm(45000); touch()
     }
 
@@ -801,6 +855,7 @@ class MainActivity : AppCompatActivity() {
             "SEARCH" -> "Let me look that up."; "READ" -> "Let me open that page."; "RECALL" -> "Let me check my memory."
             "SCREEN" -> "Let me look at the screen."; else -> "On it."
         } else ""
+        if (convoOn && r.actions.any { it.first == "END" }) endAfterSpeech = true
         if (r.actions.isNotEmpty() && agentOn()) {
             if (webUsed) m.notes.add("Skipped actions: the answer used web content, so the AI isn't allowed to change settings.")
             else r.actions.forEach { act -> runAction(act.first, act.second)?.let { m.notes.add(it) } }
@@ -890,7 +945,7 @@ class MainActivity : AppCompatActivity() {
         toolTurns.clear(); pendingSources.clear(); toolRound = 0
         save(); refresh()
         maybeSummarize()
-        if (convoOn && convoUi?.orb?.state == VoiceOrb.THINKING) convoListen()
+        if (convoOn && surface?.orbState == VoiceOrb.THINKING) convoNext()
     }
 
     // ---------- tools the AI can call (web, code, memory, screen) ----------
@@ -965,6 +1020,7 @@ class MainActivity : AppCompatActivity() {
                 if (webUsed) { cb("BLOCKED: phone control is disabled in a request that read web content."); return }
                 askPhoneApproval { ok ->
                     if (!ok) { cb("DENIED: the user did not allow phone control for this request."); return@askPhoneApproval }
+                    surface?.minimize()
                     val svc = PerChatAccessibility.instance
                     if (svc == null) { cb("FAILED: the accessibility service is off. Ask the user to switch on PerChat in Settings > Accessibility."); return@askPhoneApproval }
                     if (c.first == "SCREEN") { cb("SCREEN:\n" + svc.screenText()); return@askPhoneApproval }
@@ -987,6 +1043,11 @@ class MainActivity : AppCompatActivity() {
     // asks once per request before the AI may look at or control other apps
     private fun askPhoneApproval(then: (Boolean) -> Unit) {
         if (!confirmOn() || phoneApproved) { then(true); return }
+        val sf = surface
+        if (sf != null && !resumed) {
+            sf.confirm("Let the AI control your phone?", "For this request PerChat may read what is on your screen (never passwords) and press buttons or type in other apps. What it reads is sent to the AI.") { ok -> if (ok) phoneApproved = true; then(ok) }
+            return
+        }
         if (!resumed) { then(false); return }
         Pal.dialog(this).setTitle("Let the AI control your phone?")
             .setMessage("For this request PerChat may read what is on your screen (never passwords) and press buttons or type in other apps. What it reads is sent to the AI.")
@@ -1155,6 +1216,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ---------- tools menu screens ----------
+    private fun toggleBubble() {
+        val on = !prefs.getBoolean("bubble_on", false)
+        if (on && !Keep.canOverlay(this)) {
+            toast("Allow “Display over other apps” for PerChat, then switch the bubble on again")
+            Keep.askOverlay(this); return
+        }
+        prefs.edit().putBoolean("bubble_on", on).apply()
+        if (on && !Keep.notificationsOk(this)) notifPerm.launch("android.permission.POST_NOTIFICATIONS")
+        Keep.refresh(this)
+        toast(if (on) "Bubble on: leave PerChat and tap it to talk. The Quick Settings tile “Talk to PerChat” works too." else "Bubble off")
+    }
+
     private fun showScheduled() {
         val tasks = Sched.load(this).sortedBy { it.at }
         if (tasks.isEmpty()) { showRows(this, "Scheduled", listOf(MenuRow("Nothing scheduled. Ask the AI: “remind me tomorrow at 9”.", R.drawable.ic_check) {})); return }
@@ -1172,7 +1245,8 @@ class MainActivity : AppCompatActivity() {
             MenuRow("Keep PerChat running: " + (if (prefs.getBoolean("keep_on", false)) "ON" else "OFF"), if (prefs.getBoolean("keep_on", false)) ok else no) {
                 val on = !prefs.getBoolean("keep_on", false)
                 prefs.edit().putBoolean("keep_on", on).apply()
-                if (on) { Keep.start(this); if (!Keep.notificationsOk(this)) notifPerm.launch("android.permission.POST_NOTIFICATIONS") } else Keep.stop(this)
+                if (on && !Keep.notificationsOk(this)) notifPerm.launch("android.permission.POST_NOTIFICATIONS")
+                Keep.refresh(this)
                 showBackground()
             },
             MenuRow("Battery: " + (if (Keep.batteryUnrestricted(this)) "unrestricted" else "optimized (tap to fix)"), if (Keep.batteryUnrestricted(this)) ok else no) { Keep.askBattery(this) },
@@ -1181,6 +1255,7 @@ class MainActivity : AppCompatActivity() {
                 if (Keep.notificationsOk(this)) Keep.openAppDetails(this) else notifPerm.launch("android.permission.POST_NOTIFICATIONS")
             },
             MenuRow("Phone control (accessibility): " + (if (Keep.accessibilityOn(this)) "on" else "off (tap)"), if (Keep.accessibilityOn(this)) ok else no) { Keep.openAccessibility(this) },
+            MenuRow("Display over other apps (voice bubble): " + (if (Keep.canOverlay(this)) "allowed" else "not allowed (tap)"), if (Keep.canOverlay(this)) ok else no) { Keep.askOverlay(this) },
             MenuRow("Modify system settings: " + (if (Keep.canWriteSettings(this)) "allowed" else "not allowed (tap)"), if (Keep.canWriteSettings(this)) ok else no) { Keep.askWriteSettings(this) },
             MenuRow("App info (autostart, restricted settings…)", R.drawable.ic_link) { Keep.openAppDetails(this) }
         ))
@@ -1264,7 +1339,7 @@ class MainActivity : AppCompatActivity() {
             speaker.begin {
                 if (speakingMsg === ai) { speakingMsg = null; adapter.notifyDataSetChanged() }
                 if (streamMsg === ai) streamMsg = null
-                if (convoOn) convoListen()
+                if (convoOn) convoNext()
             }
         }
         val m = JSONObject().put("id", key()).put("type", "text").put("h", history(cont))
@@ -1439,7 +1514,7 @@ class MainActivity : AppCompatActivity() {
         }
         val say = speechText(seg.substring(0, cut))
         streamPos += cut
-        if (say.isNotBlank()) { speaker.add(say); if (convoOn) convoUi?.set(VoiceOrb.SPEAKING) }
+        if (say.isNotBlank()) { speaker.add(say); if (convoOn) surface?.set(VoiceOrb.SPEAKING) }
     }
 
     override fun onDestroy() {

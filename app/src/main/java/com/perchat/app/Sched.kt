@@ -192,6 +192,6 @@ class SchedReceiver : BroadcastReceiver() {
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(c: Context, i: Intent) {
         Sched.armAll(c)
-        if (c.getSharedPreferences("perchat", Context.MODE_PRIVATE).getBoolean("keep_on", false)) Keep.start(c)
+        Keep.refresh(c)
     }
 }

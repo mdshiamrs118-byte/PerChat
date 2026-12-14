@@ -138,8 +138,19 @@ class VoiceOrb(c: Context) : View(c) {
     }
 }
 
+/** Where a live conversation is shown: the in-app screen or the floating assistant over other apps. */
+interface ConvoSurface {
+    val orbState: Int
+    fun set(state: Int, text: String? = null)
+    fun setText(t: String)
+    fun level(l: Float)
+    fun confirm(title: String, msg: String, cb: (Boolean) -> Unit)
+    fun minimize()
+    fun dismiss()
+}
+
 /** Full-screen conversation overlay: orb, status text and live transcript. */
-class ConvoUi(private val a: AppCompatActivity, private val onClose: () -> Unit, private val onTap: () -> Unit) {
+class ConvoUi(private val a: AppCompatActivity, private val onClose: () -> Unit, private val onTap: () -> Unit) : ConvoSurface {
     val orb = VoiceOrb(a)
     private val status = TextView(a)
     private val transcript = TextView(a)
@@ -168,9 +179,16 @@ class ConvoUi(private val a: AppCompatActivity, private val onClose: () -> Unit,
     }
 
     fun show() = dlg.show()
-    fun dismiss() { dlg.setOnDismissListener(null); try { dlg.dismiss() } catch (_: Exception) {} }
+    override fun dismiss() { dlg.setOnDismissListener(null); try { dlg.dismiss() } catch (_: Exception) {} }
+    override val orbState: Int get() = orb.state
+    override fun level(l: Float) { orb.level = l }
+    override fun minimize() {}
+    override fun confirm(title: String, msg: String, cb: (Boolean) -> Unit) {
+        Pal.dialog(a).setTitle(title).setMessage(msg).setCancelable(false)
+            .setPositiveButton("Allow") { _, _ -> cb(true) }.setNegativeButton("Deny") { _, _ -> cb(false) }.show()
+    }
 
-    fun set(state: Int, text: String? = null) {
+    override fun set(state: Int, text: String?) {
         orb.state = state
         status.text = when (state) {
             VoiceOrb.LISTENING -> "Listening…"
@@ -181,5 +199,5 @@ class ConvoUi(private val a: AppCompatActivity, private val onClose: () -> Unit,
         if (text != null) transcript.text = text
     }
 
-    fun setText(t: String) { transcript.text = t }
+    override fun setText(t: String) { transcript.text = t }
 }
