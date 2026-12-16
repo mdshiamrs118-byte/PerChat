@@ -97,7 +97,7 @@ class MainActivity : AppCompatActivity() {
     private var surface: ConvoSurface? = null
     /** On-screen "what the AI is doing" pill, shown while it controls other apps. */
     private var hud: PhoneHud? = null
-    private fun phoneHud(): PhoneHud = hud ?: PhoneHud(this) { ui.post { hud?.hide(); stop() } }.also { h ->
+    private fun phoneHud(): PhoneHud = hud ?: PhoneHud(this).also { h ->
         hud = h
         PerChatAccessibility.onTouch = { x, y, long -> ui.post { hud?.ping(x, y, long) } }
     }
@@ -1201,7 +1201,6 @@ class MainActivity : AppCompatActivity() {
                         launchApp(arg) { res -> m.notes.add(res); cb(res + "\nSCREEN NOW:\n" + (PerChatAccessibility.instance?.screenText() ?: "")) }
                         return@askPhoneApproval
                     }
-                    if (act != "open") hud?.passThrough(if (act == "longpress" || act == "long") 2200 else 1500)
                     val isCoord = Regex("""\d\s*%?\s*[, ]\s*\d""").containsMatchIn(arg)
                     val ok2 = when (act) {
                         "click" -> svc.clickText(arg)
