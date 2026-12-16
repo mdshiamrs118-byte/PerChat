@@ -14,7 +14,11 @@ import android.view.accessibility.AccessibilityNodeInfo
  * Android's accessibility settings. It never runs actions by itself; only PerChat calls into it.
  */
 class PerChatAccessibility : AccessibilityService() {
-    companion object { @Volatile var instance: PerChatAccessibility? = null }
+    companion object {
+        @Volatile var instance: PerChatAccessibility? = null
+        /** Called with the pixel position of every touch the AI makes, so PerChat can draw a marker there. */
+        @Volatile var onTouch: ((Float, Float, Boolean) -> Unit)? = null
+    }
 
     override fun onServiceConnected() { instance = this }
     override fun onUnbind(intent: android.content.Intent?): Boolean { instance = null; return super.onUnbind(intent) }
@@ -38,6 +42,8 @@ class PerChatAccessibility : AccessibilityService() {
     fun screenText(): String {
         val root = rootInActiveWindow ?: return "(the screen can't be read right now)"
         val sb = StringBuilder("App: ${root.packageName}\n")
+        val dm = resources.displayMetrics
+        val r = Rect()
         fun walk(n: AccessibilityNodeInfo?) {
             if (n == null || sb.length > 4500) return
             if (n.isVisibleToUser) {
@@ -46,9 +52,12 @@ class PerChatAccessibility : AccessibilityService() {
                     if (n.isClickable) append("[tap]")
                     if (n.isEditable) append("[input]")
                     if (n.isScrollable) append("[scroll]")
+                    if (n.isLongClickable) append("[hold]")
                     if (n.isChecked) append("[on]")
                 }
-                if (!t.isNullOrBlank() || n.isEditable) sb.append("- ").append(t?.take(160) ?: "").append(' ').append(flags).append('\n')
+                n.getBoundsInScreen(r)
+                val pos = if (r.isEmpty) "" else " @${(r.exactCenterX() * 100f / dm.widthPixels).toInt()}%,${(r.exactCenterY() * 100f / dm.heightPixels).toInt()}%"
+                if (!t.isNullOrBlank() || n.isEditable) sb.append("- ").append(t?.take(160) ?: "").append(' ').append(flags).append(pos).append('\n')
             }
             for (i in 0 until n.childCount) walk(n.getChild(i))
         }
@@ -83,6 +92,29 @@ class PerChatAccessibility : AccessibilityService() {
         return if (node != null && !r.isEmpty) tap(r.exactCenterX(), r.exactCenterY()) else false
     }
 
+    /** Long-press the element with this text: uses the app's own long-click when it has one, else holds a finger on it. */
+    fun longClickText(text: String): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val want = text.trim().lowercase()
+        var node = root.findAccessibilityNodeInfosByText(text.trim()).firstOrNull { it.isVisibleToUser }
+        if (node == null) {
+            fun find(n: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+                if (n == null) return null
+                if (n.isVisibleToUser && (n.contentDescription?.toString()?.lowercase()?.contains(want) == true)) return n
+                for (i in 0 until n.childCount) find(n.getChild(i))?.let { return it }
+                return null
+            }
+            node = find(root)
+        }
+        if (node == null) return false
+        val r = Rect(); node.getBoundsInScreen(r)
+        // a real finger hold works in every app (menus, selection, drag handles); the node action is the backup
+        if (!r.isEmpty && tap(r.exactCenterX(), r.exactCenterY(), true)) return true
+        var c: AccessibilityNodeInfo? = node; var depth = 0
+        while (c != null && depth < 8) { if (c.isLongClickable && c.isEnabled) return c.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK); c = c.parent; depth++ }
+        return false
+    }
+
     /** Finger swipe. [dir] is the direction the finger moves: "up" scrolls a page further down. */
     fun swipe(dir: String): Boolean {
         val dm = resources.displayMetrics
@@ -99,8 +131,14 @@ class PerChatAccessibility : AccessibilityService() {
     }
 
     fun tap(x: Float, y: Float, long: Boolean = false): Boolean {
-        val p = Path(); p.moveTo(x, y); p.lineTo(x + 1f, y + 1f)
-        return gesture(p, if (long) 700 else 60)
+        val dm = resources.displayMetrics
+        val px = x.coerceIn(1f, dm.widthPixels - 1f); val py = y.coerceIn(1f, dm.heightPixels - 1f)
+        // a long press must not move at all (even 1px can turn it into a drag), and must outlast the
+        // system's long-press delay (500ms on most phones, longer on some ROMs)
+        val p = Path(); p.moveTo(px, py)
+        if (!long) p.lineTo(px + 1f, py + 1f)
+        onTouch?.invoke(px, py, long)
+        return gesture(p, if (long) 1100 else 60)
     }
 
     /** "x%,y%" or "x,y" in pixels */

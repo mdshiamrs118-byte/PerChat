@@ -95,6 +95,33 @@ class MainActivity : AppCompatActivity() {
     private var convoOn = false
     private var convoFails = 0
     private var surface: ConvoSurface? = null
+    /** On-screen "what the AI is doing" pill, shown while it controls other apps. */
+    private var hud: PhoneHud? = null
+    private fun phoneHud(): PhoneHud = hud ?: PhoneHud(this) { ui.post { hud?.hide(); stop() } }.also { h ->
+        hud = h
+        PerChatAccessibility.onTouch = { x, y, long -> ui.post { hud?.ping(x, y, long) } }
+    }
+    private fun hideHud() { hud?.hide(); PerChatAccessibility.onTouch = null; hud = null }
+    private fun phoneLine(act: String, arg: String): String {
+        val a = arg.trim().take(40)
+        return when (act) {
+            "open", "launch", "start" -> "Opening $a"
+            "click" -> "Tapping “$a”"
+            "tap" -> if (Regex("""\d\s*%?\s*[, ]\s*\d""").containsMatchIn(arg)) "Tapping the screen" else "Tapping “$a”"
+            "longpress", "long" -> if (Regex("""\d\s*%?\s*[, ]\s*\d""").containsMatchIn(arg)) "Long-pressing the screen" else "Long-pressing “$a”"
+            "type" -> "Typing “$a”"
+            "swipe" -> "Swiping $a"
+            "scroll" -> "Scrolling $a"
+            "home" -> "Going to the home screen"
+            "back" -> "Going back"
+            "recents" -> "Opening recent apps"
+            "notifications" -> "Opening notifications"
+            "quicksettings" -> "Opening quick settings"
+            "screenshot" -> "Taking a screenshot"
+            "lock" -> "Locking the phone"
+            else -> "Controlling the phone"
+        }
+    }
     private var endAfterSpeech = false
     private var convoMuted = false
     private var bubbleSurface: BubbleSurface? = null
@@ -191,7 +218,7 @@ class MainActivity : AppCompatActivity() {
             "MEMORY: when the user shares something worth remembering long-term (name, preferences, projects, important facts) or asks you to remember, add [[REMEMBER: one short fact]] at the end of your reply. To search older memories write one short sentence then [[RECALL: topic]]. Never store passwords or secrets. " +
             "APP CONTROL (only when the user asks): [[THEME: theme name]] (Light, Dark, AMOLED, Sakura, Lavender, Sky, Mint, Matcha, Coffee, Mocha, Ocean, Forest, Midnight Purple, Sunset, Crimson Night, Cyberpunk), [[TEXTSIZE: 80-150]], [[OPEN: app name or https link]], [[TIMER: seconds | label]], [[ALARM: HH:MM in 24h | label]], " +
             "[[SETTING: brightness | 0-100]], [[SETTING: autobrightness | on/off]], [[SETTING: timeout | seconds]], [[SETTING: rotation | on/off]], [[SETTING: volume | 0-100]], [[SETTING: flashlight | on/off]]. " +
-            "PHONE CONTROL (only when the user asks, needs the accessibility service): write one short sentence then [[SCREEN: now]] to read what is on screen, or [[PHONE: action | argument]] with action open (argument = app name; always use this to start an app), home, back, recents, notifications, quicksettings, lock, screenshot, click (argument = visible text), type (argument = text), swipe (argument = up, down, left or right = the way your finger moves, so swipe up scrolls a page further down), scroll (up or down), tap (argument = x%,y% such as 50%,80%), longpress (x%,y%). After each step you get the new screen; continue until the task is done, then tell the user briefly what you did. " +
+            "PHONE CONTROL (only when the user asks, needs the accessibility service): write one short sentence then [[SCREEN: now]] to read what is on screen, or [[PHONE: action | argument]] with action open (argument = app name; always use this to start an app), home, back, recents, notifications, quicksettings, lock, screenshot, click (argument = visible text), type (argument = text), swipe (argument = up, down, left or right = the way your finger moves, so swipe up scrolls a page further down), scroll (up or down), tap (argument = x%,y% such as 50%,80%), longpress (x%,y% or visible text; holds the finger down for about a second so menus and selection appear). Each screen line ends with @x%,y% = where that item is, and [hold] marks items that react to a long press; use those numbers for tap and longpress. After each step you get the new screen; continue until the task is done, then tell the user briefly what you did. " +
             "SCHEDULING (only when the user asks): [[REMIND: when | text]] posts a notification, [[CHECKIN: when | what you should do or ask]] starts a conversation at that time. when = 'in 30m', 'in 2h', 'today 18:00', 'tomorrow 09:00', 'daily 08:00', 'weekdays 09:00' or 'YYYY-MM-DD HH:MM'. Confirm what you set. " +
             (if (mem.isNotEmpty()) "KNOWN ABOUT THE USER (from memory): " + mem.joinToString("; ") { it.text } + ". " else "")
     }
@@ -443,7 +470,7 @@ class MainActivity : AppCompatActivity() {
         Keep.refresh(this)
     }
 
-    override fun onResume() { super.onResume(); resumed = true; if (convoOn && surface is BubbleSurface) fromBubble() }
+    override fun onResume() { super.onResume(); resumed = true; hideHud(); if (convoOn && surface is BubbleSurface) fromBubble() }
     override fun onPause() { resumed = false; super.onPause() }
 
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); handleShare(intent); handleTask(intent); handleLive(intent) }
@@ -1073,6 +1100,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun finishReq() {
+        hideHud()
         ui.removeCallbacks(watch); genQueue.clear(); busy = false
         cancels.remove(key())?.invoke()
         val finished = activeMsg
@@ -1112,6 +1140,7 @@ class MainActivity : AppCompatActivity() {
                     "Now continue the task: if more steps are needed use another tool tag (rounds are limited), otherwise write the final answer for the user's last message. " +
                     "After web results say which sites the facts came from; after code results fix errors and re-run or explain the result; if a result is empty or an action failed, say so honestly."))
                 m.status = "Thinking…"
+                if (hud?.active == true) hud?.show("Thinking about the next step…")
                 go(m, null, tool = true)
                 return
             }
@@ -1158,6 +1187,11 @@ class MainActivity : AppCompatActivity() {
                 askPhoneApproval { ok ->
                     if (!ok) { cb("DENIED: the user did not allow phone control for this request."); return@askPhoneApproval }
                     surface?.minimize()
+                    val parts0 = c.second.split("|", limit = 2).map { it.trim() }
+                    val act0 = if (c.first == "SCREEN") "screen" else parts0[0].lowercase()
+                    val arg0 = parts0.getOrNull(1) ?: ""
+                    val opening = act0 == "open" || act0 == "launch" || act0 == "start"
+                    if (!resumed || opening) phoneHud().show(if (act0 == "screen") "Reading the screen" else phoneLine(act0, arg0))
                     val svc = PerChatAccessibility.instance
                     if (svc == null) { cb("FAILED: the accessibility service is off. Ask the user to switch on PerChat in Settings > Accessibility."); return@askPhoneApproval }
                     if (c.first == "SCREEN") { cb("SCREEN:\n" + svc.screenText()); return@askPhoneApproval }
@@ -1167,17 +1201,19 @@ class MainActivity : AppCompatActivity() {
                         launchApp(arg) { res -> m.notes.add(res); cb(res + "\nSCREEN NOW:\n" + (PerChatAccessibility.instance?.screenText() ?: "")) }
                         return@askPhoneApproval
                     }
+                    if (act != "open") hud?.passThrough(if (act == "longpress" || act == "long") 2200 else 1500)
+                    val isCoord = Regex("""\d\s*%?\s*[, ]\s*\d""").containsMatchIn(arg)
                     val ok2 = when (act) {
                         "click" -> svc.clickText(arg)
                         "tap" -> if (Regex("""\d\s*%?\s*[, ]\s*\d""").containsMatchIn(arg)) svc.tapAt(arg) else svc.clickText(arg)
-                        "longpress", "long" -> svc.tapAt(arg, true)
+                        "longpress", "long", "hold" -> if (isCoord) svc.tapAt(arg, true) else svc.longClickText(arg)
                         "type" -> svc.typeText(arg)
                         "swipe" -> svc.swipe(arg)
                         "scroll" -> svc.scroll(arg) || svc.swipe(if (arg.lowercase().startsWith("up")) "down" else "up")
                         else -> svc.global(act)
                     }
                     m.notes.add(if (ok2) "Phone: $act${if (arg.isNotBlank()) " “" + arg.take(40) + "”" else ""}" else "Phone: couldn't $act${if (arg.isNotBlank()) " “" + arg.take(40) + "”" else ""}")
-                    ui.postDelayed({ cb((if (ok2) "DONE: $act $arg" else "FAILED: could not $act $arg") + "\nSCREEN NOW:\n" + (PerChatAccessibility.instance?.screenText() ?: "")) }, 1000)
+                    ui.postDelayed({ cb((if (ok2) "DONE: $act $arg" else "FAILED: could not $act $arg") + "\nSCREEN NOW:\n" + (PerChatAccessibility.instance?.screenText() ?: "")) }, if (act == "longpress" || act == "long" || act == "hold") 2000L else 1000L)
                 }
             }
             else -> cb("Unknown tool ${c.first}")
