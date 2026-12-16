@@ -59,6 +59,7 @@ class Msg(val user: Boolean, var text: String, var loading: Boolean = false) {
     var imgAttach: String? = null
     var genning = false
     var status = ""
+    var ai = ""
     val sources = mutableListOf<Src>()
     val notes = mutableListOf<String>()
 }
@@ -134,6 +135,13 @@ class MainActivity : AppCompatActivity() {
     private var streamPos = 0
     private val chatAdapter = ChatListAdapter()
     private val pending = mutableListOf<JSONObject>()
+    private class BridgeSink(val chunk: (String) -> Unit, val done: () -> Unit, val fail: (String) -> Unit)
+    private val bridgeSinks = HashMap<String, BridgeSink>()
+    private val cancels = HashMap<String, () -> Unit>()
+    private lateinit var webAi: WebAi
+    private lateinit var router: AiRouter
+    private lateinit var aiChip: TextView
+    private val aiUi by lazy { AiUi(this) { refreshAiChip() } }
     private val token = java.util.UUID.randomUUID().toString().take(8)
     private val tagRe = Regex("""\[\[\s*(IMAGE|TITLE|SEARCH|READ|RUN|RECALL|SCREEN|PHONE|REMEMBER|THEME|TEXTSIZE|OPEN|TIMER|ALARM|REMIND|CHECKIN|SETTING)\s*:\s*(.*?)\s*\]\]""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
     private val openTagRe = Regex("""\[\[\s*(IMAGE|TITLE|SEARCH|READ|RUN|RECALL|SCREEN|PHONE|REMEMBER|THEME|TEXTSIZE|OPEN|TIMER|ALARM|REMIND|CHECKIN|SETTING)\s*:\s*(.*)$""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
@@ -323,6 +331,12 @@ class MainActivity : AppCompatActivity() {
         md = Markwon.create(this)
         speaker = Speaker(applicationContext, prefs, ui)
         speaker.onError = { toast(it) }
+        val host = FrameLayout(this)
+        findViewById<FrameLayout>(R.id.root).addView(host, FrameLayout.LayoutParams(dp(380), dp(700)).apply { leftMargin = -dp(6000) })
+        webAi = WebAi(this, host)
+        router = AiRouter(this, ui, webAi, { ready }, { m, sink -> perchanceAsk(m, sink) })
+        aiChip = findViewById(R.id.aiChip)
+        aiChip.setOnClickListener { aiUi.chooser() }
         drawer = findViewById(R.id.drawer); list = findViewById(R.id.list); input = findViewById(R.id.input)
         send = findViewById(R.id.send); titleTv = findViewById(R.id.title); empty = findViewById(R.id.empty)
         panel = findViewById(R.id.panel); web = findViewById(R.id.web)
@@ -423,6 +437,7 @@ class MainActivity : AppCompatActivity() {
         web.loadUrl(prefs.getString("bridge", HOME) ?: HOME)
         applyTheme()
         refresh()
+        refreshAiChip()
         if (b == null) { handleShare(intent); handleTask(intent); handleLive(intent) }
         instance = java.lang.ref.WeakReference(this)
         Keep.refresh(this)
@@ -444,6 +459,25 @@ class MainActivity : AppCompatActivity() {
         if (convoOn) toBubble()
         else if (speechIn.active) { speechIn.stop(); micOff() }
         super.onStop()
+    }
+
+    private fun refreshAiChip() {
+        if (!::aiChip.isInitialized) return
+        val n = Ai.name(this, Ai.choice(this))
+        aiChip.text = if (n.length > 16) n.take(15) + "…" else n
+    }
+
+    // ---------- which AI wrote what ----------
+    private fun tokens(chars: Int): String { val t = (chars / 4).coerceAtLeast(1); return if (t >= 1000) "%.1fk".format(t / 1000f) else t.toString() }
+
+    private fun aiUsage(c: Chat): String {
+        val by = LinkedHashMap<String, IntArray>()   // name -> [replies, characters]
+        c.msgs.filter { !it.user && (it.text.isNotBlank() || it.pics.isNotEmpty()) }.forEach { m ->
+            val a = by.getOrPut(m.ai.ifBlank { "Perchance" }) { IntArray(2) }
+            a[0]++; a[1] += m.text.length
+        }
+        if (by.isEmpty()) return "No AI replies yet"
+        return by.entries.joinToString("\n") { "${it.key}: ${it.value[0]} repl${if (it.value[0] == 1) "y" else "ies"} (about ${tokens(it.value[1])} tokens)" }
     }
 
     // ---------- theme ----------
@@ -780,7 +814,7 @@ class MainActivity : AppCompatActivity() {
             MenuRow("Rename", R.drawable.ic_pencil) { renameChat(c) },
             MenuRow("Move to folder", R.drawable.ic_folder) { moveToFolder(c) },
             MenuRow("Delete chat", R.drawable.ic_trash) { deleteChat(c) }
-        ))
+        ), message = "AI used in this chat:\n" + aiUsage(c))
     }
 
     private fun moveToFolder(c: Chat) {
@@ -824,6 +858,7 @@ class MainActivity : AppCompatActivity() {
         drawer.closeDrawers()
         fun onoff(b: Boolean) = if (b) "ON" else "OFF"
         showRows(this, "Tools", listOf(
+            MenuRow("AI models: " + Ai.name(this, Ai.choice(this)), R.drawable.ic_chat) { aiUi.manage() },
             MenuRow("Internet access: " + onoff(webOn()), R.drawable.ic_link) {
                 prefs.edit().putBoolean("web_on", !webOn()).apply()
                 toast(if (webOn()) "The AI can now search the web and read pages" else "Internet access is off")
@@ -873,7 +908,36 @@ class MainActivity : AppCompatActivity() {
         pending.clear(); refresh()
     }
 
-    private fun exec(m: JSONObject) { if (ready) post(m) else pending.add(m) }
+    private fun exec(m: JSONObject) {
+        if (m.optString("type") == "text") runText(m) else if (ready) post(m) else pending.add(m)
+    }
+
+    // Perchance runs through the bridge page; the router decides which AI gets each request
+    private fun perchanceAsk(m: JSONObject, sink: AiSink): () -> Unit {
+        val id = m.getString("id")
+        var full = ""
+        bridgeSinks[id] = BridgeSink({ c -> full += c; sink.partial(full) }, { sink.done("Perchance") }, { msg -> sink.fail(msg) })
+        if (ready) post(m) else pending.add(m)
+        return { bridgeSinks.remove(id); pending.remove(m) }
+    }
+
+    private fun runText(m: JSONObject) {
+        val id = m.getString("id")
+        val base = if (activeMsg != null && id == key()) activeMsg!!.text else ""
+        var last = ""
+        val sink = object : AiSink {
+            override fun partial(full: String) {
+                if (full.startsWith(last)) {
+                    val d = full.substring(last.length)
+                    if (d.isNotEmpty()) onChunk(id, d)
+                } else if (mine(id)) { activeMsg!!.text = base + full; touch() }   // the website rewrote its text
+                last = full
+            }
+            override fun done(provider: String) { cancels.remove(id); if (mine(id)) activeMsg!!.ai = provider; onDoneMsg(id) }
+            override fun fail(msg: String) { cancels.remove(id); onErr(id, msg) }
+        }
+        cancels[id] = router.run(m, sink)
+    }
 
     private fun post(m: JSONObject) {
         val js = "(function(m){try{if(window.__pcHandle){window.__pcHandle(m);return;}}catch(e){}" +
@@ -886,10 +950,10 @@ class MainActivity : AppCompatActivity() {
     inner class Bridge {
         @JavascriptInterface fun onLog(m: String) { ui.post { addLog(m) } }
         @JavascriptInterface fun onReady() { ui.post { setReady() } }
-        @JavascriptInterface fun onText(id: String, c: String) { ui.post { onChunk(id, c) } }
-        @JavascriptInterface fun onDone(id: String) { ui.post { onDoneMsg(id) } }
+        @JavascriptInterface fun onText(id: String, c: String) { ui.post { bridgeSinks[id]?.chunk?.invoke(c) ?: onChunk(id, c) } }
+        @JavascriptInterface fun onDone(id: String) { ui.post { val b = bridgeSinks.remove(id); if (b != null) b.done() else onDoneMsg(id) } }
         @JavascriptInterface fun onImage(id: String, url: String) { ui.post { onImageMsg(id, url) } }
-        @JavascriptInterface fun onError(id: String, msg: String) { ui.post { onErr(id, msg) } }
+        @JavascriptInterface fun onError(id: String, msg: String) { ui.post { val b = bridgeSinks.remove(id); if (b != null) b.fail(msg) else onErr(id, msg) } }
     }
 
     private fun mine(id: String) = busy && id == key() && activeMsg != null
@@ -1010,6 +1074,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun finishReq() {
         ui.removeCallbacks(watch); genQueue.clear(); busy = false
+        cancels.remove(key())?.invoke()
         val finished = activeMsg
         if (finished != null && streamMsg === finished) { speaker.close(); streamMsg = null }
         activeMsg?.genning = false; activeMsg?.status = ""; activeMsg = null
@@ -1465,7 +1530,7 @@ class MainActivity : AppCompatActivity() {
         val m = JSONObject().put("id", key()).put("type", "text").put("h", history(cont))
         um?.imgAttach?.let { pth -> dataUrl(pth)?.let { du -> m.put("img", du) } }
         exec(m)
-        arm(45000)
+        arm(if (Ai.chain(this).firstOrNull()?.kind == Ai.PERCHANCE) 45000 else 150000)
     }
 
     private fun history(cont: Boolean = false): String {
@@ -1484,6 +1549,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun stop() {
+        cancels.values.toList().forEach { it() }; cancels.clear()
         stopSpeaking()
         activeMsg?.apply { loading = false; genning = false; if (text.isBlank() && pics.isEmpty()) text = "Stopped." }
         activeReq = -1; finishReq()
@@ -1644,6 +1710,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         if (instance?.get() === this) instance = null
         if (convoOn) { convoOn = false; ui.removeCallbacks(capTick); speechIn.stop(); surface?.dismiss(); surface = null; Keep.live(this, false) }
+        webAi.destroy()
         speaker.release()
         super.onDestroy()
     }
@@ -1874,7 +1941,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 val srcs = JSONArray()
                 x.sources.forEach { sr -> srcs.put(JSONObject().put("t", sr.title).put("u", sr.url)) }
-                m.put(JSONObject().put("u", x.user).put("t", x.text).put("pics", pics).put("src", srcs).put("nt", JSONArray(x.notes))
+                m.put(JSONObject().put("u", x.user).put("t", x.text).put("pics", pics).put("src", srcs).put("nt", JSONArray(x.notes)).put("ai", x.ai)
                     .put("fn", x.fileName ?: "").put("ft", x.fileText ?: "").put("ia", x.imgAttach?.let(mp) ?: ""))
             }
             a.put(JSONObject().put("id", c.id).put("title", c.title).put("at", c.autoTitle).put("pin", c.pinned).put("fd", c.folder)
@@ -1896,6 +1963,7 @@ class MainActivity : AppCompatActivity() {
                 val msg = Msg(x.getBoolean("u"), x.getString("t"))
                 msg.fileName = x.optString("fn").ifEmpty { null }; msg.fileText = x.optString("ft").ifEmpty { null }
                 msg.imgAttach = x.optString("ia").ifEmpty { null }?.let(mp)
+                msg.ai = x.optString("ai", "")
                 x.optJSONArray("nt")?.let { na -> for (k in 0 until na.length()) msg.notes.add(na.getString(k)) }
                 x.optJSONArray("src")?.let { sa -> for (k in 0 until sa.length()) { val so = sa.getJSONObject(k); msg.sources.add(Src(so.optString("t"), so.optString("u"))) } }
                 val pa = x.optJSONArray("pics")
@@ -2110,6 +2178,11 @@ class MainActivity : AppCompatActivity() {
                 renderBody(blocks, st)
             }
 
+            v.findViewById<TextView>(R.id.aitag).apply {
+                visibility = if (m.loading || (st.isBlank() && m.pics.isEmpty())) View.GONE else View.VISIBLE
+                text = "via " + m.ai.ifBlank { "Perchance" }
+                setTextColor(Pal.dim)
+            }
             val nbox = v.findViewById<LinearLayout>(R.id.notes)
             nbox.removeAllViews()
             m.notes.forEach { n ->

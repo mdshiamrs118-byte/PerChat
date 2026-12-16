@@ -151,8 +151,10 @@ object Pal {
 class MenuRow(val label: String, val icon: Int, val act: () -> Unit)
 
 /** A popup listing rows that each have an icon. */
-fun showRows(a: AppCompatActivity, title: String, rows: List<MenuRow>, negative: String = "Close", onNeg: () -> Unit = {}) {
-    Pop(a).setTitle(title).setRows(rows).setNegativeButton(negative) { _, _ -> onNeg() }.show()
+fun showRows(a: AppCompatActivity, title: String, rows: List<MenuRow>, negative: String = "Close", message: String? = null, onNeg: () -> Unit = {}) {
+    val p = Pop(a).setTitle(title)
+    if (!message.isNullOrBlank()) p.setMessage(message)
+    p.setRows(rows).setNegativeButton(negative) { _, _ -> onNeg() }.show()
 }
 
 /** Theme picker, custom theme editor, colour picker and text size. */

@@ -503,7 +503,7 @@ class Speaker(private val ctx: Context, private val prefs: SharedPreferences, pr
 --------------------------------------------------------------------------- */
 class VoiceUi(private val a: AppCompatActivity, private val sp: Speaker, private val prefs: SharedPreferences) {
 
-    private fun rowsDialog(title: String, rows: List<MenuRow>, negative: String, onNeg: () -> Unit) = showRows(a, title, rows, negative, onNeg)
+    private fun rowsDialog(title: String, rows: List<MenuRow>, negative: String, onNeg: () -> Unit) = showRows(a, title, rows, negative, onNeg = onNeg)
 
     private fun dp(v: Int) = (v * a.resources.displayMetrics.density).toInt()
     private fun toast(m: String) = Toast.makeText(a, m, Toast.LENGTH_LONG).show()
