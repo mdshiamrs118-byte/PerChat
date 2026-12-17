@@ -46,4 +46,10 @@ class ReplyParserTest {
         assertTrue(r.tools.isEmpty())
         assertEquals(listOf("REMEMBER" to "likes tea"), r.actions)
     }
+
+    @Test fun endTagIsAnActionAndRemovedFromText() {
+        val r = ReplyParser.parse("Bye for now! [[END: bye]]")
+        assertEquals(listOf("END" to "bye"), r.actions)
+        assertEquals("Bye for now!", r.text)
+    }
 }

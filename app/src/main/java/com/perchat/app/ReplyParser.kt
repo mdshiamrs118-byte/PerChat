@@ -4,8 +4,8 @@ package com.perchat.app
 class Parsed(val text: String, val pics: List<Pic>, val title: String?, val tools: List<Pair<String, String>> = emptyList(), val actions: List<Pair<String, String>> = emptyList())
 
 object ReplyParser {
-    val tagRe = Regex("""\[\[\s*(IMAGE|TITLE|SEARCH|READ|RUN|RECALL|SCREEN|PHONE|REMEMBER|THEME|TEXTSIZE|OPEN|TIMER|ALARM|REMIND|CHECKIN|SETTING)\s*:\s*(.*?)\s*\]\]""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-    val openTagRe = Regex("""\[\[\s*(IMAGE|TITLE|SEARCH|READ|RUN|RECALL|SCREEN|PHONE|REMEMBER|THEME|TEXTSIZE|OPEN|TIMER|ALARM|REMIND|CHECKIN|SETTING)\s*:\s*(.*)$""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    val tagRe = Regex("""\[\[\s*(IMAGE|TITLE|SEARCH|READ|RUN|RECALL|SCREEN|PHONE|REMEMBER|THEME|TEXTSIZE|OPEN|TIMER|ALARM|REMIND|CHECKIN|SETTING|END)\s*:\s*(.*?)\s*\]\]""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    val openTagRe = Regex("""\[\[\s*(IMAGE|TITLE|SEARCH|READ|RUN|RECALL|SCREEN|PHONE|REMEMBER|THEME|TEXTSIZE|OPEN|TIMER|ALARM|REMIND|CHECKIN|SETTING|END)\s*:\s*(.*)$""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
     val sizeRe = Regex("""^\s*(portrait|landscape|square)\s*[|:;,\-–—]\s*(.*)$""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
     val jsonRe = Regex("\"prompt\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"")
     val loopKinds = setOf("SEARCH", "READ", "RUN", "RECALL", "SCREEN", "PHONE")
