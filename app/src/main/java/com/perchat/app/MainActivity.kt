@@ -75,7 +75,6 @@ private sealed class LRow {
     class Head(val f: Folder, val count: Int) : LRow()
     class Item(val c: Chat, val indent: Boolean) : LRow()
 }
-private class Parsed(val text: String, val pics: List<Pic>, val title: String?, val tools: List<Pair<String, String>> = emptyList(), val actions: List<Pair<String, String>> = emptyList())
 
 class MainActivity : AppCompatActivity() {
     private lateinit var web: WebView
@@ -170,17 +169,28 @@ class MainActivity : AppCompatActivity() {
     private lateinit var aiChip: TextView
     private val aiUi by lazy { AiUi(this) { refreshAiChip() } }
     private val token = java.util.UUID.randomUUID().toString().take(8)
-    private val tagRe = Regex("""\[\[\s*(IMAGE|TITLE|SEARCH|READ|RUN|RECALL|SCREEN|PHONE|REMEMBER|THEME|TEXTSIZE|OPEN|TIMER|ALARM|REMIND|CHECKIN|SETTING)\s*:\s*(.*?)\s*\]\]""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-    private val openTagRe = Regex("""\[\[\s*(IMAGE|TITLE|SEARCH|READ|RUN|RECALL|SCREEN|PHONE|REMEMBER|THEME|TEXTSIZE|OPEN|TIMER|ALARM|REMIND|CHECKIN|SETTING)\s*:\s*(.*)$""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-    private val sizeRe = Regex("""^\s*(portrait|landscape|square)\s*[|:;,\-–—]\s*(.*)$""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-    private val jsonRe = Regex("\"prompt\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"")
-    private val loopKinds = setOf("SEARCH", "READ", "RUN", "RECALL", "SCREEN", "PHONE")
-    private val actionKinds = setOf("REMEMBER", "THEME", "TEXTSIZE", "OPEN", "TIMER", "ALARM", "REMIND", "CHECKIN", "SETTING", "END")
+    private val loopKinds get() = ReplyParser.loopKinds
     private val bmpCache = object : LruCache<String, Bitmap>(24 * 1024 * 1024) { override fun sizeOf(k: String, b: Bitmap) = b.byteCount }
-    private fun bmpOf(p: String): Bitmap? = bmpCache.get(p) ?: BitmapFactory.decodeFile(p)?.also { bmpCache.put(p, it) }
+    private fun bmpOf(p: String): Bitmap? = bmpCache.get(p) ?: run {
+        val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(p, o)
+        var ss = 1
+        while (o.outWidth / ss > 2048 || o.outHeight / ss > 2048) ss *= 2   // phone screens never need more
+        BitmapFactory.decodeFile(p, BitmapFactory.Options().apply { inSampleSize = ss })
+    }?.also { bmpCache.put(p, it) }
     private val genQueue = ArrayDeque<Int>()
     private var genIdx = -1
     private val toolTurns = mutableListOf<JSONObject>()
+    /** Screenshot waiting to go with the next tool-loop request (set when the screen has little readable text). */
+    private var toolImg: String? = null
+    private fun screenReply(svc: PerChatAccessibility, head: String, cb: (String) -> Unit) {
+        val t = svc.screenText()
+        if (t.lines().size >= 5) { cb(head + t); return }
+        svc.shot { du ->
+            toolImg = du
+            cb(head + t + if (du != null) "\n(This screen has little readable text, so a screenshot of it is attached. Look at it and use tap | x%,y%.)" else "")
+        }
+    }
     private val pendingSources = mutableListOf<Src>()
     private var toolRound = 0
     private var webUsed = false
@@ -218,7 +228,7 @@ class MainActivity : AppCompatActivity() {
             "MEMORY: when the user shares something worth remembering long-term (name, preferences, projects, important facts) or asks you to remember, add [[REMEMBER: one short fact]] at the end of your reply. To search older memories write one short sentence then [[RECALL: topic]]. Never store passwords or secrets. " +
             "APP CONTROL (only when the user asks): [[THEME: theme name]] (Light, Dark, AMOLED, Sakura, Lavender, Sky, Mint, Matcha, Coffee, Mocha, Ocean, Forest, Midnight Purple, Sunset, Crimson Night, Cyberpunk), [[TEXTSIZE: 80-150]], [[OPEN: app name or https link]], [[TIMER: seconds | label]], [[ALARM: HH:MM in 24h | label]], " +
             "[[SETTING: brightness | 0-100]], [[SETTING: autobrightness | on/off]], [[SETTING: timeout | seconds]], [[SETTING: rotation | on/off]], [[SETTING: volume | 0-100]], [[SETTING: flashlight | on/off]]. " +
-            "PHONE CONTROL (only when the user asks, needs the accessibility service): write one short sentence then [[SCREEN: now]] to read what is on screen, or [[PHONE: action | argument]] with action open (argument = app name; always use this to start an app), home, back, recents, notifications, quicksettings, lock, screenshot, click (argument = visible text), type (argument = text), swipe (argument = up, down, left or right = the way your finger moves, so swipe up scrolls a page further down), scroll (up or down), tap (argument = x%,y% such as 50%,80%), longpress (x%,y% or visible text; holds the finger down for about a second so menus and selection appear). Each screen line ends with @x%,y% = where that item is, and [hold] marks items that react to a long press; use those numbers for tap and longpress. After each step you get the new screen; continue until the task is done, then tell the user briefly what you did. " +
+            "PHONE CONTROL (only when the user asks, needs the accessibility service): write one short sentence then [[SCREEN: now]] to read what is on screen, or [[PHONE: action | argument]] with action open (argument = app name; always use this to start an app), home, back, recents, notifications, quicksettings, lock, screenshot, click (argument = visible text), type (argument = text), swipe (argument = up, down, left or right = the way your finger moves, so swipe up scrolls a page further down), scroll (up or down), tap (argument = x%,y% such as 50%,80%), longpress (x%,y% or visible text; holds the finger down for about a second so menus and selection appear). Each screen line ends with @x%,y% = where that item is, and [hold] marks items that react to a long press; Each screen line starts with #N. For tap, click, longpress and type give that number instead of text, e.g. [[PHONE: tap | #12]], [[PHONE: longpress | #12]], [[PHONE: type | #5 | hello]]. Numbers only belong to the latest screen reading, so after every action use the new list it returns. @x%,y% is where an item is on screen. If the screen text is nearly empty a screenshot is attached: then use tap | x%,y%. After each step you get the new screen; continue until the task is done, then tell the user briefly what you did. " +
             "SCHEDULING (only when the user asks): [[REMIND: when | text]] posts a notification, [[CHECKIN: when | what you should do or ask]] starts a conversation at that time. when = 'in 30m', 'in 2h', 'today 18:00', 'tomorrow 09:00', 'daily 08:00', 'weekdays 09:00' or 'YYYY-MM-DD HH:MM'. Confirm what you set. " +
             (if (mem.isNotEmpty()) "KNOWN ABOUT THE USER (from memory): " + mem.joinToString("; ") { it.text } + ". " else "")
     }
@@ -232,37 +242,7 @@ class MainActivity : AppCompatActivity() {
         return r.trimEnd()
     }
 
-    private fun parseReply(t: String): Parsed {
-        val pics = mutableListOf<Pic>()
-        val tools = mutableListOf<Pair<String, String>>()
-        val actions = mutableListOf<Pair<String, String>>()
-        var title: String? = null
-        fun take(kind: String, body: String) {
-            val k = kind.uppercase()
-            if (k in loopKinds) {
-                if (tools.size < 4 && body.isNotBlank()) tools.add(k to body.lines().first().trim())
-            } else if (k in actionKinds) {
-                if (actions.size < 10 && body.isNotBlank()) actions.add(k to body.lines().first().trim())
-            } else if (kind.equals("TITLE", true)) {
-                if (title == null) title = body.lines().first().trim().trim('"', '\'', '*', '“', '”').take(40)
-            } else if (pics.size < 4) {
-                val mm = sizeRe.find(body)
-                val size = mm?.groupValues?.get(1)?.lowercase() ?: "square"
-                val full = (mm?.groupValues?.get(2) ?: body).trim()
-                val parts = full.split(Regex("""\s--no\s""", RegexOption.IGNORE_CASE), limit = 2)
-                val prompt = parts[0].trim()
-                val neg = parts.getOrNull(1)?.trim()?.trimEnd('.') ?: ""
-                if (prompt.isNotBlank()) pics.add(Pic(null, prompt, size, neg))
-            }
-        }
-        tagRe.findAll(t).forEach { take(it.groupValues[1], it.groupValues[2]) }
-        var s = t.replace(tagRe, "")
-        openTagRe.find(s)?.let { take(it.groupValues[1], it.groupValues[2]); s = s.substring(0, it.range.first) }
-        if (pics.isEmpty() && (s.contains("text2im") || (s.trimStart().startsWith("{") && s.contains("\"prompt\"")))) {
-            jsonRe.find(s)?.let { pics.add(Pic(null, it.groupValues[1].replace("\\\"", "\"").replace("\\n", " ").trim(), "square")); s = "" }
-        }
-        return Parsed(s.trim(), pics, title, tools, actions)
-    }
+    private fun parseReply(t: String): Parsed = ReplyParser.parse(t)
 
     private fun key() = "$token-$activeReq"
     private var ready = false
@@ -483,6 +463,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
+        if (saveQueued) saveNow()
         if (convoOn) toBubble()
         else if (speechIn.active) { speechIn.stop(); micOff() }
         super.onStop()
@@ -681,7 +662,7 @@ class MainActivity : AppCompatActivity() {
                 val key = capYou + "|" + txt
                 if (key != lastCap) { lastCap = key; s.setCaption(capYou, txt) }
             }
-            ui.postDelayed(this, 100)
+            ui.postDelayed(this, if (surface?.orbState == VoiceOrb.SPEAKING) 100L else 250L)
         }
     }
 
@@ -1194,13 +1175,14 @@ class MainActivity : AppCompatActivity() {
                     if (!resumed || opening) phoneHud().show(if (act0 == "screen") "Reading the screen" else phoneLine(act0, arg0))
                     val svc = PerChatAccessibility.instance
                     if (svc == null) { cb("FAILED: the accessibility service is off. Ask the user to switch on PerChat in Settings > Accessibility."); return@askPhoneApproval }
-                    if (c.first == "SCREEN") { cb("SCREEN:\n" + svc.screenText()); return@askPhoneApproval }
+                    if (c.first == "SCREEN") { screenReply(svc, "SCREEN:\n", cb); return@askPhoneApproval }
                     val parts = c.second.split("|", limit = 2).map { it.trim() }
                     val act = parts[0].lowercase(); val arg = parts.getOrNull(1) ?: ""
                     if (act == "open" || act == "launch" || act == "start") {
                         launchApp(arg) { res -> m.notes.add(res); cb(res + "\nSCREEN NOW:\n" + (PerChatAccessibility.instance?.screenText() ?: "")) }
                         return@askPhoneApproval
                     }
+                    svc.resetGesture()
                     val isCoord = Regex("""\d\s*%?\s*[, ]\s*\d""").containsMatchIn(arg)
                     val ok2 = when (act) {
                         "click" -> svc.clickText(arg)
@@ -1212,7 +1194,13 @@ class MainActivity : AppCompatActivity() {
                         else -> svc.global(act)
                     }
                     m.notes.add(if (ok2) "Phone: $act${if (arg.isNotBlank()) " “" + arg.take(40) + "”" else ""}" else "Phone: couldn't $act${if (arg.isNotBlank()) " “" + arg.take(40) + "”" else ""}")
-                    ui.postDelayed({ cb((if (ok2) "DONE: $act $arg" else "FAILED: could not $act $arg") + "\nSCREEN NOW:\n" + (PerChatAccessibility.instance?.screenText() ?: "")) }, if (act == "longpress" || act == "long" || act == "hold") 2000L else 1000L)
+                    val isLong = act == "longpress" || act == "long" || act == "hold"
+                    svc.afterSettled(if (isLong) 1300L else 450L, if (isLong) 3200L else 2600L) {
+                        val good = ok2 && PerChatAccessibility.instance?.gestureState != 2
+                        val head = (if (good) "DONE: $act $arg" else "FAILED: could not $act $arg") + "\nSCREEN NOW:\n"
+                        val s2 = PerChatAccessibility.instance
+                        if (s2 != null) screenReply(s2, head, cb) else cb(head)
+                    }
                 }
             }
             else -> cb("Unknown tool ${c.first}")
@@ -1542,7 +1530,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun go(ai: Msg, um: Msg?, cont: Boolean = false, tool: Boolean = false) {
-        if (!tool) { toolTurns.clear(); pendingSources.clear(); toolRound = 0; webUsed = false; phoneApproved = false }
+        if (!tool) { toolTurns.clear(); pendingSources.clear(); toolRound = 0; webUsed = false; phoneApproved = false; toolImg = null }
         busy = true; activeMsg = ai; activeChat = cur; activeReq = ++reqCounter
         val continuing = tool && streamMsg === ai   // the previous step is still being spoken: keep that speech going
         if (continuing) streamPos = shown(ai.text).length
@@ -1564,6 +1552,8 @@ class MainActivity : AppCompatActivity() {
         }
         val m = JSONObject().put("id", key()).put("type", "text").put("h", history(cont))
         um?.imgAttach?.let { pth -> dataUrl(pth)?.let { du -> m.put("img", du) } }
+        if (tool) { toolImg?.let { m.put("img", it) }; toolImg = null }
+        m.put("tools", webOn() || agentOn())
         exec(m)
         arm(if (Ai.chain(this).firstOrNull()?.kind == Ai.PERCHANCE) 45000 else 150000)
     }
@@ -1769,6 +1759,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refresh() {
+        ui.removeCallbacks(touchRun); touchQueued = false
         empty.visibility = if (cur.msgs.isEmpty()) View.VISIBLE else View.GONE
         titleTv.text = if (cur.msgs.isEmpty()) "PerChat" else cur.title
         adapter.notifyDataSetChanged(); refreshChatList()
@@ -1777,7 +1768,11 @@ class MainActivity : AppCompatActivity() {
         if (follow) list.post { list.scrollBy(0, 100000) }
     }
 
-    private fun touch() {
+    private var touchQueued = false
+    private val touchRun = Runnable { touchQueued = false; touchNow() }
+    /** Streaming calls this per chunk; redraw at most ~15x/s so long replies stay smooth. */
+    private fun touch() { if (!touchQueued) { touchQueued = true; ui.postDelayed(touchRun, 66) } }
+    private fun touchNow() {
         val i = cur.msgs.size - 1
         if (i < 0) return
         adapter.notifyItemChanged(i)
@@ -2014,10 +2009,27 @@ class MainActivity : AppCompatActivity() {
         return out
     }
 
-    private fun save() { prefs.edit().putString("chats", chatsToJson { it }.toString()).apply() }
+    private val chatsFile by lazy { File(filesDir, "chats.json") }
+    private val saveIo = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private var saveQueued = false
+    private val saveRun = Runnable { saveQueued = false; saveNow() }
+    /** Many call sites save after every little change; coalesce them into one write. */
+    private fun save() { if (!saveQueued) { saveQueued = true; ui.postDelayed(saveRun, 600) } }
+    private fun saveNow() {
+        ui.removeCallbacks(saveRun); saveQueued = false
+        val data = try { chatsToJson { it }.toString() } catch (_: Exception) { return }   // built on the UI thread: the lists are not thread-safe
+        saveIo.execute {
+            try {
+                val tmp = File(filesDir, "chats.json.tmp")
+                tmp.writeText(data)
+                if (!tmp.renameTo(chatsFile)) { chatsFile.delete(); tmp.renameTo(chatsFile) }
+                if (prefs.contains("chats")) prefs.edit().remove("chats").apply()   // old location, no longer needed
+            } catch (_: Exception) {}
+        }
+    }
 
     private fun loadChats() {
-        try { chats.addAll(chatsFromJson(JSONArray(prefs.getString("chats", "[]"))) { it }) } catch (_: Exception) {}
+        try { chats.addAll(chatsFromJson(JSONArray(if (chatsFile.exists()) chatsFile.readText() else prefs.getString("chats", "[]"))) { it }) } catch (_: Exception) {}
     }
 
     // ---------- adapters ----------

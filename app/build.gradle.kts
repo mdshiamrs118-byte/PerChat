@@ -15,8 +15,10 @@ android {
         getByName("debug") { signingConfig = signingConfigs.getByName("fixed") }
         getByName("release") {
             signingConfig = signingConfigs.getByName("fixed")
-            isMinifyEnabled = false
+            // R8 shrinks unused library code. If a release build ever misbehaves, set this back to false.
+            isMinifyEnabled = true
             isShrinkResources = false
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
     lint { checkReleaseBuilds = false; abortOnError = false }
@@ -31,4 +33,6 @@ dependencies {
     implementation("androidx.drawerlayout:drawerlayout:1.2.0")
     implementation("io.noties.markwon:core:4.6.2")
     implementation("org.apache.commons:commons-compress:1.26.2")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    testImplementation("junit:junit:4.13.2")
 }

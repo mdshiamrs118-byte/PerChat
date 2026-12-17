@@ -23,7 +23,65 @@ class PerChatAccessibility : AccessibilityService() {
     override fun onServiceConnected() { instance = this }
     override fun onUnbind(intent: android.content.Intent?): Boolean { instance = null; return super.onUnbind(intent) }
     override fun onDestroy() { instance = null; super.onDestroy() }
-    override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
+    /** The elements listed by the latest screenText(), so the AI can say "#12" instead of guessing by text or position. */
+    @Volatile private var snapshot: List<AccessibilityNodeInfo> = emptyList()
+    private val idxRe = Regex("""^\s*#(\d+)""")
+    private fun isIdx(arg: String) = idxRe.containsMatchIn(arg)
+    private fun nodeAt(arg: String): AccessibilityNodeInfo? {
+        val i = idxRe.find(arg)?.groupValues?.get(1)?.toIntOrNull() ?: return null
+        val n = snapshot.getOrNull(i - 1) ?: return null
+        return if (n.refresh()) n else null   // false = the screen changed and this element is gone
+    }
+
+    /** Screenshot (Android 11+) as a small JPEG data URL, for apps whose screen has no readable text. */
+    fun shot(cb: (String?) -> Unit) {
+        if (android.os.Build.VERSION.SDK_INT < 30) { cb(null); return }
+        try {
+            takeScreenshot(android.view.Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
+                override fun onSuccess(r: ScreenshotResult) {
+                    try {
+                        val hw = android.graphics.Bitmap.wrapHardwareBuffer(r.hardwareBuffer, r.colorSpace)
+                        val soft = hw?.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
+                        r.hardwareBuffer.close()
+                        if (soft == null) { cb(null); return }
+                        val k = 1080f / maxOf(soft.width, soft.height)
+                        val b = if (k < 1f) android.graphics.Bitmap.createScaledBitmap(soft, (soft.width * k).toInt(), (soft.height * k).toInt(), true) else soft
+                        val bos = java.io.ByteArrayOutputStream()
+                        b.compress(android.graphics.Bitmap.CompressFormat.JPEG, 70, bos)
+                        cb("data:image/jpeg;base64," + android.util.Base64.encodeToString(bos.toByteArray(), android.util.Base64.NO_WRAP))
+                    } catch (_: Exception) { cb(null) }
+                }
+                override fun onFailure(code: Int) { cb(null) }
+            })
+        } catch (_: Exception) { cb(null) }
+    }
+
+    /** Time of the last window/content change: lets PerChat wait until the screen has settled instead of sleeping a fixed time. */
+    @Volatile private var lastChange = 0L
+    /** 0 = no gesture / pending, 1 = finished, 2 = cancelled by the system or the app. */
+    @Volatile var gestureState = 0
+    private val h = android.os.Handler(android.os.Looper.getMainLooper())
+
+    override fun onAccessibilityEvent(e: AccessibilityEvent?) {
+        when (e?.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED, AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED -> lastChange = android.os.SystemClock.uptimeMillis()
+        }
+    }
+
+    /** Calls [done] once the screen has been quiet for [quietMs] (but not before [minMs]), or at [maxMs] at the latest. */
+    fun afterSettled(minMs: Long, maxMs: Long, quietMs: Long = 350, done: () -> Unit) {
+        val start = android.os.SystemClock.uptimeMillis()
+        val tick = object : Runnable {
+            override fun run() {
+                val now = android.os.SystemClock.uptimeMillis()
+                val gestureBusy = gestureState == 0 && gestureStarted
+                if ((now - start >= minMs && now - lastChange >= quietMs && !gestureBusy) || now - start >= maxMs) done()
+                else h.postDelayed(this, 80)
+            }
+        }
+        h.postDelayed(tick, minOf(minMs, 120L))
+    }
     override fun onInterrupt() {}
 
     fun global(action: String): Boolean = when (action.lowercase().replace(" ", "").replace("_", "")) {
@@ -44,6 +102,8 @@ class PerChatAccessibility : AccessibilityService() {
         val sb = StringBuilder("App: ${root.packageName}\n")
         val dm = resources.displayMetrics
         val r = Rect()
+        val seen = HashSet<String>()
+        val snap = ArrayList<AccessibilityNodeInfo>()
         fun walk(n: AccessibilityNodeInfo?) {
             if (n == null || sb.length > 4500) return
             if (n.isVisibleToUser) {
@@ -57,11 +117,16 @@ class PerChatAccessibility : AccessibilityService() {
                 }
                 n.getBoundsInScreen(r)
                 val pos = if (r.isEmpty) "" else " @${(r.exactCenterX() * 100f / dm.widthPixels).toInt()}%,${(r.exactCenterY() * 100f / dm.heightPixels).toInt()}%"
-                if (!t.isNullOrBlank() || n.isEditable) sb.append("- ").append(t?.take(160) ?: "").append(' ').append(flags).append(pos).append('\n')
+                if ((!t.isNullOrBlank() || n.isEditable) && seen.add("$t$flags$pos")) {
+                    snap.add(n)
+                    sb.append('#').append(snap.size).append(' ').append(t?.take(160) ?: "").append(' ').append(flags).append(pos).append('\n')
+                }
             }
             for (i in 0 until n.childCount) walk(n.getChild(i))
         }
         walk(root)
+        if (sb.length > 4500) sb.append("(more below — scroll to see it)")
+        snapshot = snap
         return sb.toString().trim()
     }
 
@@ -73,6 +138,12 @@ class PerChatAccessibility : AccessibilityService() {
     }
 
     fun clickText(text: String): Boolean {
+        if (isIdx(text)) {
+            val n = nodeAt(text) ?: return false
+            if (clickableParent(n)?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true) return true
+            val r0 = Rect(); n.getBoundsInScreen(r0)
+            return !r0.isEmpty && tap(r0.exactCenterX(), r0.exactCenterY())
+        }
         val root = rootInActiveWindow ?: return false
         val want = text.trim().lowercase()
         var node = root.findAccessibilityNodeInfosByText(text.trim()).firstOrNull { it.isVisibleToUser }
@@ -94,6 +165,12 @@ class PerChatAccessibility : AccessibilityService() {
 
     /** Long-press the element with this text: uses the app's own long-click when it has one, else holds a finger on it. */
     fun longClickText(text: String): Boolean {
+        if (isIdx(text)) {
+            val n = nodeAt(text) ?: return false
+            val r0 = Rect(); n.getBoundsInScreen(r0)
+            if (!r0.isEmpty && tap(r0.exactCenterX(), r0.exactCenterY(), true)) return true
+            return n.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)
+        }
         val root = rootInActiveWindow ?: return false
         val want = text.trim().lowercase()
         var node = root.findAccessibilityNodeInfosByText(text.trim()).firstOrNull { it.isVisibleToUser }
@@ -150,17 +227,34 @@ class PerChatAccessibility : AccessibilityService() {
         return tap(x, y, long)
     }
 
+    @Volatile private var gestureStarted = false
+    /** Call before each new AI action so an old gesture result is not mistaken for this one. */
+    fun resetGesture() { gestureState = 0; gestureStarted = false }
     private fun gesture(p: Path, ms: Long): Boolean = try {
-        dispatchGesture(GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(p, 0, ms)).build(), null, null)
-    } catch (_: Exception) { false }
+        gestureState = 0; gestureStarted = true
+        val ok = dispatchGesture(GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(p, 0, ms)).build(),
+            object : GestureResultCallback() {
+                override fun onCompleted(g: GestureDescription?) { gestureState = 1 }
+                override fun onCancelled(g: GestureDescription?) { gestureState = 2 }
+            }, h)
+        if (!ok) gestureStarted = false
+        ok
+    } catch (_: Exception) { gestureStarted = false; false }
 
     fun foregroundPackage(): String? = rootInActiveWindow?.packageName?.toString()
 
     fun launch(i: Intent) { i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED); startActivity(i) }
 
-    fun typeText(text: String): Boolean {
+    fun typeText(text0: String): Boolean {
+        var text = text0
+        var target: AccessibilityNodeInfo? = null
+        Regex("""^\s*(#\d+)\s*\|\s*(.*)$""", RegexOption.DOT_MATCHES_ALL).find(text0)?.let { m ->
+            target = nodeAt(m.groupValues[1]) ?: return false
+            text = m.groupValues[2]
+            target!!.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        }
         val root = rootInActiveWindow ?: return false
-        var target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (target == null) target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         if (target == null) {
             fun firstEdit(n: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
                 if (n == null) return null

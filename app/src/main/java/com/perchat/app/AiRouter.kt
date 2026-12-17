@@ -58,9 +58,9 @@ class AiRouter(
                     val k = ApiKeys.find(act, p.id.removePrefix("api:"))
                     if (k == null) { inner.fail("this API key was removed"); return }
                     val holder = ApiClient.Holder()
-                    cancelCur = { try { holder.conn?.disconnect() } catch (_: Exception) {} }
+                    cancelCur = { try { holder.cancel() } catch (_: Exception) {} }
                     thread {
-                        val out = ApiClient.call(k, ApiClient.messages(h, img), { full -> ui.post { inner.partial(full) } }, holder)
+                        val out = ApiClient.call(k, ApiClient.messages(h, img), { full -> ui.post { inner.partial(full) } }, holder, tools = if (m.optBoolean("tools")) ApiClient.toolSpec else null)
                         ui.post {
                             ApiClient.record(act, k, out)
                             if (out.kind == ApiClient.OK) inner.done(p.name) else inner.fail(out.error)

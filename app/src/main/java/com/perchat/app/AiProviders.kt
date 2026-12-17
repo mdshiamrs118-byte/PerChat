@@ -6,6 +6,7 @@ import android.webkit.WebStorage
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
+import okhttp3.MediaType.Companion.toMediaType
 import java.net.URL
 import java.util.UUID
 
@@ -100,7 +101,36 @@ object ApiClient {
     const val OTHER = 4
 
     class Out(val kind: Int, val text: String, val error: String)
-    class Holder { @Volatile var conn: HttpURLConnection? = null }
+    class Holder { @Volatile var call: okhttp3.Call? = null; fun cancel() { try { call?.cancel() } catch (_: Exception) {} } }
+
+    /** Native function-calling schema. Calls the model makes are turned back into PerChat's [[TAG: ...]] form, so the rest of the app is unchanged. */
+    val toolSpec: JSONArray by lazy {
+        fun str(d: String) = JSONObject().put("type", "string").put("description", d)
+        fun fn(name: String, desc: String, props: JSONObject, req: List<String>) = JSONObject().put("type", "function").put("function",
+            JSONObject().put("name", name).put("description", desc)
+                .put("parameters", JSONObject().put("type", "object").put("properties", props).put("required", JSONArray(req))))
+        JSONArray()
+            .put(fn("phone", "Control the user's phone. Only when the user asked for it. Use element numbers like #12 from the latest screen reading.",
+                JSONObject().put("action", JSONObject().put("type", "string").put("enum", JSONArray(listOf("open", "tap", "click", "longpress", "type", "swipe", "scroll", "home", "back", "recents", "notifications", "quicksettings", "screenshot", "lock"))))
+                    .put("argument", str("open: app name. tap/click/longpress: #number, visible text, or x%,y%. type: '#number | text'. swipe/scroll: up, down, left or right.")), listOf("action")))
+            .put(fn("screen", "Read what is on the phone screen right now.", JSONObject(), listOf()))
+            .put(fn("search", "Search the web.", JSONObject().put("query", str("search query")), listOf("query")))
+            .put(fn("read", "Open a web page and read it.", JSONObject().put("url", str("full URL")), listOf("url")))
+            .put(fn("recall", "Search the user's saved long-term memories.", JSONObject().put("query", str("keywords")), listOf("query")))
+    }
+
+    private fun tagFor(name: String, args: String): String {
+        val a = try { JSONObject(args.ifBlank { "{}" }) } catch (_: Exception) { JSONObject() }
+        fun s(k: String) = a.optString(k).replace(Regex("\\s+"), " ").replace("]]", "] ]").trim()
+        return when (name) {
+            "phone" -> s("action").let { act -> if (act.isBlank()) "" else "[[PHONE: $act" + s("argument").let { g -> if (g.isNotBlank()) " | $g" else "" } + "]]" }
+            "screen" -> "[[SCREEN: now]]"
+            "search" -> s("query").let { if (it.isBlank()) "" else "[[SEARCH: $it]]" }
+            "read" -> s("url").let { if (it.isBlank()) "" else "[[READ: $it]]" }
+            "recall" -> s("query").let { if (it.isBlank()) "" else "[[RECALL: $it]]" }
+            else -> ""
+        }
+    }
 
     /** Turns PerChat's history into chat messages. The leading rules turn becomes a system message. */
     fun messages(h: JSONArray, img: String?): JSONArray {
@@ -139,39 +169,68 @@ object ApiClient {
         }
     }
 
+    private val http by lazy {
+        okhttp3.OkHttpClient.Builder().connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS).readTimeout(60, java.util.concurrent.TimeUnit.SECONDS).build()
+    }
+
     /** Blocking: run it on a background thread. [onPartial] receives the whole text so far. */
-    fun call(k: ApiKey, msgs: JSONArray, onPartial: (String) -> Unit, holder: Holder = Holder(), stream: Boolean = true): Out {
+    fun call(k: ApiKey, msgs: JSONArray, onPartial: (String) -> Unit, holder: Holder = Holder(), stream: Boolean = true, tools: JSONArray? = null): Out {
         return try {
-            val conn = URL(k.baseUrl.trimEnd('/') + "/chat/completions").openConnection() as HttpURLConnection
-            holder.conn = conn
-            conn.requestMethod = "POST"; conn.connectTimeout = 15000; conn.readTimeout = 60000; conn.doOutput = true
-            conn.setRequestProperty("Content-Type", "application/json")
-            conn.setRequestProperty("Accept", "text/event-stream, application/json")
-            if (k.key.isNotBlank()) conn.setRequestProperty("Authorization", "Bearer ${k.key}")
             val body = JSONObject().put("model", k.model).put("messages", msgs).put("stream", stream)
-            conn.outputStream.use { it.write(body.toString().toByteArray()) }
-            val code = conn.responseCode
-            if (code !in 200..299) return classify(code, conn.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty())
-            val full = StringBuilder()
-            if ((conn.contentType ?: "").contains("event-stream")) {
-                conn.inputStream.bufferedReader().use { r ->
+            if (tools != null) body.put("tools", tools)
+            val req = okhttp3.Request.Builder().url(k.baseUrl.trimEnd('/') + "/chat/completions")
+                .header("Accept", "text/event-stream, application/json")
+                .apply { if (k.key.isNotBlank()) header("Authorization", "Bearer ${k.key}") }
+                .post(okhttp3.RequestBody.create("application/json".toMediaType(), body.toString())).build()
+            val c = http.newCall(req)
+            holder.call = c
+            c.execute().use { resp ->
+                val code = resp.code
+                if (code == 400 && tools != null) return@use call(k, msgs, onPartial, holder, stream, null)   // no function calling here
+                if (code !in 200..299) return@use classify(code, resp.body?.string().orEmpty())
+                val full = StringBuilder()
+                val calls = LinkedHashMap<Int, Pair<StringBuilder, StringBuilder>>()
+                if ((resp.header("Content-Type") ?: "").contains("event-stream")) {
+                    val src = resp.body!!.source()
                     while (true) {
-                        val line = r.readLine() ?: break
+                        val line = src.readUtf8Line() ?: break
                         if (!line.startsWith("data:")) continue
                         val d = line.substring(5).trim()
                         if (d == "[DONE]") break
                         try {
-                            val delta = JSONObject(d).optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta")?.optString("content", "") ?: ""
+                            val dObj = JSONObject(d).optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta")
+                            dObj?.optJSONArray("tool_calls")?.let { arr ->
+                                for (q in 0 until arr.length()) {
+                                    val t = arr.optJSONObject(q) ?: continue
+                                    val cc = calls.getOrPut(t.optInt("index", q)) { Pair(StringBuilder(), StringBuilder()) }
+                                    val f = t.optJSONObject("function") ?: continue
+                                    f.optString("name", "").let { if (it.isNotEmpty() && it != "null") cc.first.append(it) }
+                                    f.optString("arguments", "").let { if (it.isNotEmpty() && it != "null") cc.second.append(it) }
+                                }
+                            }
+                            val delta = dObj?.optString("content", "") ?: ""
                             if (delta.isNotEmpty() && delta != "null") { full.append(delta); onPartial(full.toString()) }
                         } catch (_: Exception) {}
                     }
+                } else {
+                    val text = resp.body!!.string()
+                    val msgObj = JSONObject(text).getJSONArray("choices").getJSONObject(0).getJSONObject("message")
+                    full.append(msgObj.optString("content").let { if (it == "null") "" else it })
+                    msgObj.optJSONArray("tool_calls")?.let { arr ->
+                        for (q in 0 until arr.length()) {
+                            val f = arr.optJSONObject(q)?.optJSONObject("function") ?: continue
+                            calls[q] = Pair(StringBuilder(f.optString("name")), StringBuilder(f.optString("arguments")))
+                        }
+                    }
+                    onPartial(full.toString())
                 }
-            } else {
-                val text = conn.inputStream.bufferedReader().use { it.readText() }
-                val c = JSONObject(text).getJSONArray("choices").getJSONObject(0).getJSONObject("message").optString("content")
-                full.append(c); onPartial(full.toString())
+                calls.values.forEach { (n, a) ->
+                    val tag = tagFor(n.toString(), a.toString())
+                    if (tag.isNotBlank()) { if (full.isNotEmpty() && !full.endsWith("\n")) full.append("\n"); full.append(tag) }
+                }
+                if (calls.isNotEmpty()) onPartial(full.toString())
+                if (full.isEmpty()) Out(OTHER, "", "empty reply") else Out(OK, full.toString(), "")
             }
-            if (full.isEmpty()) Out(OTHER, "", "empty reply") else Out(OK, full.toString(), "")
         } catch (e: Exception) { Out(OTHER, "", e.message ?: e.javaClass.simpleName) }
     }
 

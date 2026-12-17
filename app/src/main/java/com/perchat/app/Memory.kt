@@ -20,13 +20,26 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.widget.doOnTextChanged
 
 /** Long-term memory: facts the AI saved about the user, searchable by keywords. */
-class MemoryDb(ctx: Context) : SQLiteOpenHelper(ctx, "memory.db", null, 1) {
+class MemoryDb(ctx: Context) : SQLiteOpenHelper(ctx, "memory.db", null, 2) {
     class Item(val id: Long, val text: String, val ts: Long)
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE mem (id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL, ts INTEGER NOT NULL)")
+        addFts(db)
     }
-    override fun onUpgrade(db: SQLiteDatabase, o: Int, n: Int) {}
+    override fun onUpgrade(db: SQLiteDatabase, o: Int, n: Int) { if (o < 2) addFts(db) }
+
+    /** Full-text index kept in sync by triggers; search() uses it and falls back to a plain scan if it is unavailable. */
+    private fun addFts(db: SQLiteDatabase) {
+        try {
+            db.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS mem_fts USING fts4(content=\"mem\", text, tokenize=unicode61)")
+            db.execSQL("CREATE TRIGGER IF NOT EXISTS mem_bu BEFORE UPDATE ON mem BEGIN DELETE FROM mem_fts WHERE docid=old.rowid; END")
+            db.execSQL("CREATE TRIGGER IF NOT EXISTS mem_bd BEFORE DELETE ON mem BEGIN DELETE FROM mem_fts WHERE docid=old.rowid; END")
+            db.execSQL("CREATE TRIGGER IF NOT EXISTS mem_au AFTER UPDATE ON mem BEGIN INSERT INTO mem_fts(docid, text) VALUES(new.rowid, new.text); END")
+            db.execSQL("CREATE TRIGGER IF NOT EXISTS mem_ai AFTER INSERT ON mem BEGIN INSERT INTO mem_fts(docid, text) VALUES(new.rowid, new.text); END")
+            db.execSQL("INSERT INTO mem_fts(mem_fts) VALUES('rebuild')")
+        } catch (_: Exception) {}
+    }
 
     fun add(text: String): Boolean {
         val t = text.trim().take(300)
@@ -53,7 +66,15 @@ class MemoryDb(ctx: Context) : SQLiteOpenHelper(ctx, "memory.db", null, 1) {
     fun search(q: String, limit: Int = 6): List<Item> {
         val toks = Regex("[\\p{L}\\p{N}]{3,}").findAll(q.lowercase()).map { it.value }.filter { it !in stop }.distinct().toList()
         if (toks.isEmpty()) return emptyList()
-        return all().map { it to toks.count { t -> it.text.lowercase().contains(t) } }
+        val pool = try {
+            val match = toks.joinToString(" OR ") { "$it*" }
+            val out = mutableListOf<Item>()
+            readableDatabase.rawQuery("SELECT id, text, ts FROM mem WHERE id IN (SELECT docid FROM mem_fts WHERE mem_fts MATCH ?) LIMIT 80", arrayOf(match)).use { c ->
+                while (c.moveToNext()) out.add(Item(c.getLong(0), c.getString(1), c.getLong(2)))
+            }
+            out
+        } catch (_: Exception) { all() }.ifEmpty { all() }   // nothing indexed matched: scan everything (finds word middles too)
+        return pool.map { it to toks.count { t -> it.text.lowercase().contains(t) } }
             .filter { it.second > 0 }
             .sortedWith(compareByDescending<Pair<Item, Int>> { it.second }.thenByDescending { it.first.ts })
             .take(limit).map { it.first }
