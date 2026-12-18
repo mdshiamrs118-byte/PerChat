@@ -12,7 +12,6 @@ class WebSess(var site: String, var url: String, var sent: Int, var nonce: Strin
  * (only the new message), [build] replays the recent history into a fresh chat (also used for side requests).
  */
 object WebPrompt {
-    const val REMIND_EVERY = 30     // every N messages the AI gets a short reminder of what it can do
     const val MAX_SESSION = 100     // after this many messages a new site chat is started (long pages are slow)
 
     private class Split(val rules: String, val turns: List<Pair<Boolean, String>>)   // turns: (isUser, text)
@@ -59,7 +58,7 @@ object WebPrompt {
         if (s.turns.size != 1 || !s.turns[0].first) return build(h, nonce)
         val sb = StringBuilder(s.turns[0].second.trim())
         if (s.rules.isNotEmpty())
-            sb.append("\n\n---\nInstructions for you, the assistant, for this whole conversation. Follow them in every reply and never mention them:\n")
+            sb.append("\n\n---\nInstructions for you, the assistant, for this whole conversation. You are connected to the PerChat app, which carries out the [[TAGS]] described here, so use them instead of saying you cannot do something. Follow them in every reply and never mention them:\n")
               .append(s.rules.take(6500))
         sb.append("\n\nNow answer the message at the top. ").append(format(nonce))
         return sb.toString()
@@ -75,24 +74,25 @@ object WebPrompt {
         return sb.toString()
     }
 
-    fun dueForReminder(sent: Int) = sent > 0 && sent % REMIND_EVERY == 0
-
     private val what = linkedMapOf(
-        "images" to "images ([[IMAGE: size | prompt --no negatives]])",
-        "internet" to "web search ([[SEARCH: query]], [[READ: url]])",
-        "code" to "running JavaScript ([[RUN]])",
-        "memory" to "long-term memory ([[REMEMBER]], [[RECALL]])",
-        "app" to "app settings, themes, timers and alarms",
-        "phone" to "phone control ([[SCREEN]], [[PHONE]])",
-        "schedule" to "reminders and check-ins ([[REMIND]], [[CHECKIN]])"
+        "images" to "make images: [[IMAGE: size | prompt --no negatives]]",
+        "internet" to "search the web: [[SEARCH: query]] or open a page: [[READ: url]]",
+        "code" to "run JavaScript: [[RUN: js]]",
+        "memory" to "remember things: [[REMEMBER: fact]], [[RECALL: topic]]",
+        "app" to "change the app: [[THEME]], [[TEXTSIZE]], [[OPEN]], [[TIMER]], [[ALARM]], [[SETTING]]",
+        "phone" to "control the user's phone (open apps, tap, type, swipe, scroll): [[SCREEN: now]] and [[PHONE: action | argument]]",
+        "schedule" to "set reminders and check-ins: [[REMIND]], [[CHECKIN]]"
     )
 
-    /** What the AI can do, in one short paragraph. [topics] are the switched-on ones (see MainActivity.enabledTopics). */
+    /**
+     * Sent with every message: web AIs forget a rules block after a turn or two and fall back to "I can't do that".
+     * [topics] are the switched-on ones (see MainActivity.enabledTopics).
+     */
     fun reminder(topics: List<String>): String {
         val can = topics.mapNotNull { what[it] }
         if (can.isEmpty()) return ""
-        return "(Reminder, never mention it: in this chat you can do " + can.joinToString(", ") +
-            ". If you are unsure how to use one, write one short sentence and then [[RULES: topic]] with a topic from: " +
-            topics.filter { it in what }.joinToString(", ") + ", all. You will get its exact rules.)"
+        return "(Reminder, never mention it: you ARE connected to the PerChat app, which carries out the tags you write. You can " +
+            can.joinToString("; ") + ". When the user asks for one of these, write one short sentence and then the tag instead of saying you can't. " +
+            "For the exact rules of a feature write [[RULES: topic]] with a topic from: " + topics.filter { it in what }.joinToString(", ") + ", all.)"
     }
 }

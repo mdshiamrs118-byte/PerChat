@@ -32,7 +32,7 @@ class AiRouter(
         val img = m.optString("img").ifEmpty { null }
         // A chat that already has a conversation on a chat website stays on that site (switching would put the site out of sync).
         val chatId = m.optString("chat").ifEmpty { null }
-        val remind = m.optString("remind").ifEmpty { null }   // short list of what the AI can do, sent every few messages
+        val remind = m.optString("remind").ifEmpty { null }   // short list of what the AI can do, sent with every message
         val extra = m.optString("extra").ifEmpty { null }     // rules of abilities switched on since the chat's last message (or "no longer available")
         val caps = m.optString("caps")                        // the topics that are on now
         val saved = chatId?.let { sessionOf(it) }
@@ -88,7 +88,7 @@ class AiRouter(
                         val s = pinned?.takeIf { resume && it.site == site.id }
                         val prompt = when {
                             chatId == null -> WebPrompt.build(h, nonce)   // side request (summary ...): its own throw-away site chat
-                            s != null -> WebPrompt.next(h, nonce, listOfNotNull(extra, if (WebPrompt.dueForReminder(s.sent)) remind else null).joinToString("\n\n").ifEmpty { null })
+                            s != null -> WebPrompt.next(h, nonce, listOfNotNull(extra, remind).joinToString("\n\n").ifEmpty { null })
                             else -> WebPrompt.first(h, nonce)
                         }
                         val ws = if (chatId != null) WebAi.Sess(chatId, s?.url, s?.nonce) else null

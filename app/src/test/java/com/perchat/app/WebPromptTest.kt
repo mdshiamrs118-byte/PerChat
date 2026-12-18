@@ -42,15 +42,21 @@ class WebPromptTest {
     @Test fun reminderOnlyMentionsSwitchedOnFeatures() {
         val r = WebPrompt.reminder(listOf("images", "internet"))
         assertTrue(r.contains("[[RULES: topic]]"))
+        assertTrue(r.contains("[[SEARCH: query]]"))
         assertTrue(r.contains("images, internet, all"))
-        assertFalse(r.contains("phone control"))
+        assertFalse(r.contains("[[PHONE"))
         assertEquals("", WebPrompt.reminder(emptyList()))
     }
 
-    @Test fun reminderIsDueEveryThirtyMessages() {
-        assertFalse(WebPrompt.dueForReminder(0))
-        assertFalse(WebPrompt.dueForReminder(29))
-        assertTrue(WebPrompt.dueForReminder(30))
-        assertTrue(WebPrompt.dueForReminder(60))
+    @Test fun reminderTellsTheAiToWriteTheTagInsteadOfRefusing() {
+        val r = WebPrompt.reminder(listOf("phone"))
+        assertTrue(r.contains("[[PHONE: action | argument]]"))
+        assertTrue(r.contains("instead of saying you can't"))
+    }
+
+    @Test fun nextMessageCarriesTheReminder() {
+        val n = WebPrompt.next(many, "n3", WebPrompt.reminder(listOf("phone")))
+        assertTrue(n.startsWith("draw"))
+        assertTrue(n.contains("[[PHONE: action | argument]]"))
     }
 }
