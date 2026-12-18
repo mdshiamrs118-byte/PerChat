@@ -3,6 +3,8 @@ on:
   push:
     branches: [main, master]
   workflow_dispatch:
+permissions:
+  contents: write   # needed to create the release
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -23,8 +25,23 @@ jobs:
         run: gradle testDebugUnitTest --no-daemon
         continue-on-error: true
       - run: gradle assembleRelease --no-daemon
+      - name: Name the APK
+        id: apk
+        run: |
+          V=$(grep -o 'versionName = "[^"]*"' app/build.gradle.kts | cut -d'"' -f2)
+          N="PerChat-v${V}-build${GITHUB_RUN_NUMBER}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$N"
+          echo "name=$N" >> "$GITHUB_OUTPUT"
+          echo "tag=v${V}-build${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "title=PerChat v${V} (build ${GITHUB_RUN_NUMBER})" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: PerChat-release
-          path: app/build/outputs/apk/release/app-release.apk
+          path: ${{ steps.apk.outputs.name }}
           if-no-files-found: error
+      - name: Publish a GitHub release with the APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ steps.apk.outputs.tag }}" "${{ steps.apk.outputs.name }}" \
+            --title "${{ steps.apk.outputs.title }}" --generate-notes --target "$GITHUB_SHA"
