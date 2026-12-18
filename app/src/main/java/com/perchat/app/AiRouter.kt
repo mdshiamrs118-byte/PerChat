@@ -22,13 +22,24 @@ class AiRouter(
     private val ui: Handler,
     private val web: WebAi,
     private val perchanceReady: () -> Boolean,
-    private val perchanceAsk: (JSONObject, AiSink) -> (() -> Unit)
+    private val perchanceAsk: (JSONObject, AiSink) -> (() -> Unit),
+    private val sessionOf: (String) -> WebSess?,            // the site conversation a PerChat chat (by id) is tied to, if any
+    private val setSession: (String, WebSess?) -> Unit      // remembers (or forgets) it
 ) {
     /** Returns a function that cancels the request. */
     fun run(m: JSONObject, sink: AiSink): () -> Unit {
         val h = JSONArray(m.getString("h"))
         val img = m.optString("img").ifEmpty { null }
-        val chain = Ai.chain(act)
+        // A chat that already has a conversation on a chat website stays on that site (switching would put the site out of sync).
+        val chatId = m.optString("chat").ifEmpty { null }
+        val remind = m.optString("remind").ifEmpty { null }   // short list of what the AI can do, sent every few messages
+        val extra = m.optString("extra").ifEmpty { null }     // rules of abilities switched on since the chat's last message (or "no longer available")
+        val caps = m.optString("caps")                        // the topics that are on now
+        val saved = chatId?.let { sessionOf(it) }
+        val savedSite = saved?.let { WebSites.find(act, it.site) }?.takeIf { WebSites.ready(act, it.id) }
+        if (saved != null && savedSite == null && chatId != null) setSession(chatId, null)   // site removed or logged out: unlock the chat
+        val pinned = if (saved != null && savedSite != null) saved else null
+        val chain = if (pinned != null && savedSite != null) listOf(Prov("web:" + savedSite.id, savedSite.name + " (web)", Ai.WEB)) else Ai.chain(act)
         var cancelled = false
         var cancelCur: (() -> Unit)? = null
 
@@ -70,11 +81,26 @@ class AiRouter(
                 else -> {
                     val site = WebSites.find(act, p.id.removePrefix("web:"))
                     if (site == null) { inner.fail("this site was removed"); return }
-                    val nonce = java.util.UUID.randomUUID().toString().replace("-", "").take(8)
                     cancelCur = { web.cancel() }
-                    web.ask(site, WebPrompt.build(h, nonce), nonce, 150_000, { part -> inner.partial(part) }) { text, err ->
-                        if (text != null) { inner.partial(text); inner.done(p.name) } else inner.fail(err ?: "no reply")
+                    // [resume] = continue the chat's conversation on the site (only the new message is typed); otherwise a new one is started
+                    fun send(resume: Boolean) {
+                        val nonce = java.util.UUID.randomUUID().toString().replace("-", "").take(8)
+                        val s = pinned?.takeIf { resume && it.site == site.id }
+                        val prompt = when {
+                            chatId == null -> WebPrompt.build(h, nonce)   // side request (summary ...): its own throw-away site chat
+                            s != null -> WebPrompt.next(h, nonce, listOfNotNull(extra, if (WebPrompt.dueForReminder(s.sent)) remind else null).joinToString("\n\n").ifEmpty { null })
+                            else -> WebPrompt.first(h, nonce)
+                        }
+                        val ws = if (chatId != null) WebAi.Sess(chatId, s?.url, s?.nonce) else null
+                        web.ask(site, prompt, nonce, 150_000, { part -> inner.partial(part) }, { text, err ->
+                            if (err == WebAi.GONE && s != null) send(false)   // the saved conversation is gone: start a new one and replay the history once
+                            else if (text != null) {
+                                if (chatId != null) setSession(chatId, WebSess(site.id, web.currentUrl().ifEmpty { s?.url ?: site.url }, (s?.sent ?: 0) + 1, nonce, caps))
+                                inner.partial(text); inner.done(p.name)
+                            } else inner.fail(err ?: "no reply")
+                        }, ws)
                     }
+                    send(pinned != null && pinned.sent < WebPrompt.MAX_SESSION)
                 }
             }
         }

@@ -35,4 +35,5 @@ dependencies {
     implementation("org.apache.commons:commons-compress:1.26.2")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20231013")   // real org.json for local tests (Android's is a stub there)
 }

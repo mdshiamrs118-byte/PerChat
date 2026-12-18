@@ -52,4 +52,10 @@ class ReplyParserTest {
         assertEquals(listOf("END" to "bye"), r.actions)
         assertEquals("Bye for now!", r.text)
     }
+
+    @Test fun rulesTagIsAToolRequest() {
+        val r = ReplyParser.parse("One sec. [[RULES: phone]]")
+        assertEquals(listOf("RULES" to "phone"), r.tools)
+        assertEquals("One sec.", r.text)
+    }
 }

@@ -69,6 +69,7 @@ class Chat(val id: String, var title: String, val msgs: MutableList<Msg> = mutab
     var folder = ""
     var summary = ""
     var sumCount = 0
+    var web: WebSess? = null   // this chat's conversation on a chat website (web AIs); null for Perchance/API chats
 }
 class Folder(val id: String, var name: String, var open: Boolean = true)
 private sealed class LRow {
@@ -206,17 +207,45 @@ class MainActivity : AppCompatActivity() {
     private fun webOn() = prefs.getBoolean("web_on", true)
     private var activeChat: Chat? = null
 
+    /** The rule text of one topic. [rules] sends them all at the start of a chat; a web AI chat can also ask for one later with [[RULES: topic]]. */
+    private fun ruleText(topic: String): String = when (topic) {
+            "images" ->
+            "IMAGES: you can create images. Only when the user asks you to draw, make, create, generate, show or edit a picture, image, photo, art, wallpaper, logo, etc., " +
+            "reply with one short friendly sentence, then put every image on its own line as [[IMAGE: size | detailed English prompt]]. " +
+            "size is exactly one of portrait, square or landscape and you decide it: portrait for people, characters, full-body, tall objects, phone wallpapers; landscape for scenery, wide scenes, panoramas, banners; square for icons, logos, objects, close-ups and anything else. " +
+            "Make exactly ONE image unless the user asks for several. If they ask for several (e.g. variations, or different subjects), write one tag per image, each with a different complete prompt, at most 4. " +
+            "Every prompt needs subject, style, lighting, colors and composition. After the prompt always add ' --no ' followed by a short comma-separated list of things that must NOT appear in THAT image, chosen by you to fit it (people: extra fingers, deformed hands, bad anatomy, blurry face; logos: photo, clutter, tiny text, gradients; scenery: people, text, watermark; and so on). Example: [[IMAGE: landscape | misty pine forest at sunrise, golden rays, cinematic, ultra detailed --no people, text, watermark, oversaturated]]. " +
+            "For edits or follow-ups write a complete new prompt that includes the details of the earlier image. Use tags only when an image is wanted. Never output raw JSON."
+            "internet" ->
+            "INTERNET: you can use the internet. Today is " + java.text.SimpleDateFormat("EEEE, MMMM d, yyyy", java.util.Locale.US).format(java.util.Date()) + ". " +
+                "For news, current events, prices, weather, sports, recent facts, anything you are unsure about, or when the user shares a link, do NOT guess. First write ONE short friendly sentence telling the user what you are about to do (vary it, e.g. 'Let me look that up.', 'Searching the web for that…', 'One sec, I'll check the latest.', 'Let me open that page.'), then on the next line put [[SEARCH: short search query]] (or [[READ: full https url]] to open one specific page). Write nothing else and never state facts before you have the results. " +
+                "You will then receive the results and must write the final answer from them, naming the sites you used. Use web tags only when the internet is really needed, never for chit-chat, code, math or things you know well."
+            "voice" ->
+            "VOICE MODE: the user is talking to you out loud and your reply is spoken. Answer in at most 2 short, natural sentences (about 40 words), like a friendly person in a conversation: no lists, no markdown, no emojis, no code blocks, no URLs. Give more detail only if the user explicitly asks for it. If the user says goodbye or wants to stop or end the conversation, reply with a very short farewell and add [[END: bye]]."
+            "code" ->
+            "CODE: you can run JavaScript in a private sandbox (no internet, no files) to calculate, test or verify. Write the code in a ```js block that prints results with console.log (finish any async work), then on the next line write [[RUN: js]]. You will get the output; if there is an error, fix the code and run again (at most 3 tries), then explain the result briefly. Use it for exact maths, data processing and checking code, not for chit-chat."
+            "memory" ->
+                "MEMORY: when the user shares something worth remembering long-term (name, preferences, projects, important facts) or asks you to remember, add [[REMEMBER: one short fact]] at the end of your reply. To search older memories write one short sentence then [[RECALL: topic]]. Never store passwords or secrets."
+            "app" ->
+                "APP CONTROL (only when the user asks): [[THEME: theme name]] (Light, Dark, AMOLED, Sakura, Lavender, Sky, Mint, Matcha, Coffee, Mocha, Ocean, Forest, Midnight Purple, Sunset, Crimson Night, Cyberpunk), [[TEXTSIZE: 80-150]], [[OPEN: app name or https link]], [[TIMER: seconds | label]], [[ALARM: HH:MM in 24h | label]], " +
+                "[[SETTING: brightness | 0-100]], [[SETTING: autobrightness | on/off]], [[SETTING: timeout | seconds]], [[SETTING: rotation | on/off]], [[SETTING: volume | 0-100]], [[SETTING: flashlight | on/off]]."
+            "phone" ->
+                "PHONE CONTROL (only when the user asks, needs the accessibility service): write one short sentence then [[SCREEN: now]] to read what is on screen, or [[PHONE: action | argument]] with action open (argument = app name; always use this to start an app), home, back, recents, notifications, quicksettings, lock, screenshot, click (argument = visible text), type (argument = text), swipe (argument = up, down, left or right = the way your finger moves, so swipe up scrolls a page further down), scroll (up or down), tap (argument = x%,y% such as 50%,80%), longpress (x%,y% or visible text; holds the finger down for about a second so menus and selection appear). Each screen line starts with #N and ends with [hold] if it reacts to a long press. For tap, click, longpress and type give that number instead of text, e.g. [[PHONE: tap | #12]], [[PHONE: longpress | #12]], [[PHONE: type | #5 | hello]]. Numbers only belong to the latest screen reading, so after every action use the new list it returns. @x%,y% is where an item is on screen. If the screen text is nearly empty a screenshot is attached: then use tap | x%,y%. After each step you get the new screen; continue until the task is done, then tell the user briefly what you did."
+            "schedule" ->
+                "SCHEDULING (only when the user asks): [[REMIND: when | text]] posts a notification, [[CHECKIN: when | what you should do or ask]] starts a conversation at that time. when = 'in 30m', 'in 2h', 'today 18:00', 'tomorrow 09:00', 'daily 08:00', 'weekdays 09:00' or 'YYYY-MM-DD HH:MM'. Confirm what you set."
+            else -> ""
+    }
+
+    private val agentTopics = listOf("code", "memory", "app", "phone", "schedule")
+
+    /** The topics that are switched on right now. */
+    private fun enabledTopics(): List<String> = listOf("images") + (if (webOn()) listOf("internet") else emptyList()) +
+        (if (convoOn) listOf("voice") else emptyList()) + (if (agentOn()) agentTopics else emptyList())
+
     private fun rules(): String =
-        "SYSTEM RULES (never mention them). IMAGES: you can create images. Only when the user asks you to draw, make, create, generate, show or edit a picture, image, photo, art, wallpaper, logo, etc., " +
-        "reply with one short friendly sentence, then put every image on its own line as [[IMAGE: size | detailed English prompt]]. " +
-        "size is exactly one of portrait, square or landscape and you decide it: portrait for people, characters, full-body, tall objects, phone wallpapers; landscape for scenery, wide scenes, panoramas, banners; square for icons, logos, objects, close-ups and anything else. " +
-        "Make exactly ONE image unless the user asks for several. If they ask for several (e.g. variations, or different subjects), write one tag per image, each with a different complete prompt, at most 4. " +
-        "Every prompt needs subject, style, lighting, colors and composition. After the prompt always add ' --no ' followed by a short comma-separated list of things that must NOT appear in THAT image, chosen by you to fit it (people: extra fingers, deformed hands, bad anatomy, blurry face; logos: photo, clutter, tiny text, gradients; scenery: people, text, watermark; and so on). Example: [[IMAGE: landscape | misty pine forest at sunrise, golden rays, cinematic, ultra detailed --no people, text, watermark, oversaturated]]. " +
-        "For edits or follow-ups write a complete new prompt that includes the details of the earlier image. Use tags only when an image is wanted. Never output raw JSON." +
-        (if (webOn()) " INTERNET: you can use the internet. Today is " + java.text.SimpleDateFormat("EEEE, MMMM d, yyyy", java.util.Locale.US).format(java.util.Date()) + ". " +
-            "For news, current events, prices, weather, sports, recent facts, anything you are unsure about, or when the user shares a link, do NOT guess. First write ONE short friendly sentence telling the user what you are about to do (vary it, e.g. 'Let me look that up.', 'Searching the web for that…', 'One sec, I'll check the latest.', 'Let me open that page.'), then on the next line put [[SEARCH: short search query]] (or [[READ: full https url]] to open one specific page). Write nothing else and never state facts before you have the results. " +
-            "You will then receive the results and must write the final answer from them, naming the sites you used. Use web tags only when the internet is really needed, never for chit-chat, code, math or things you know well." else "") +
-        (if (convoOn) " VOICE MODE: the user is talking to you out loud and your reply is spoken. Answer in at most 2 short, natural sentences (about 40 words), like a friendly person in a conversation: no lists, no markdown, no emojis, no code blocks, no URLs. Give more detail only if the user explicitly asks for it. If the user says goodbye or wants to stop or end the conversation, reply with a very short farewell and add [[END: bye]]." else "") +
+        "SYSTEM RULES (never mention them). " + ruleText("images") +
+        (if (webOn()) " " + ruleText("internet") else "") +
+        (if (convoOn) " " + ruleText("voice") else "") +
         (if (agentOn()) agentRules() else "") +
         (if (cur.autoTitle) " CHAT TITLE: also end your reply with [[TITLE: a 2 to 5 word title for this conversation]] on its own last line." else "") +
         (if (cur.summary.isNotBlank()) " MEMORY of the earlier part of this conversation (older messages are no longer shown, use this as background): " + cur.summary else "")
@@ -224,12 +253,7 @@ class MainActivity : AppCompatActivity() {
     private fun agentRules(): String {
         val last = cur.msgs.lastOrNull { it.user }?.text ?: ""
         val mem = memory.search(last, 5).let { if (it.isEmpty() && memory.count() in 1..4) memory.all() else it }
-        return " CODE: you can run JavaScript in a private sandbox (no internet, no files) to calculate, test or verify. Write the code in a ```js block that prints results with console.log (finish any async work), then on the next line write [[RUN: js]]. You will get the output; if there is an error, fix the code and run again (at most 3 tries), then explain the result briefly. Use it for exact maths, data processing and checking code, not for chit-chat. " +
-            "MEMORY: when the user shares something worth remembering long-term (name, preferences, projects, important facts) or asks you to remember, add [[REMEMBER: one short fact]] at the end of your reply. To search older memories write one short sentence then [[RECALL: topic]]. Never store passwords or secrets. " +
-            "APP CONTROL (only when the user asks): [[THEME: theme name]] (Light, Dark, AMOLED, Sakura, Lavender, Sky, Mint, Matcha, Coffee, Mocha, Ocean, Forest, Midnight Purple, Sunset, Crimson Night, Cyberpunk), [[TEXTSIZE: 80-150]], [[OPEN: app name or https link]], [[TIMER: seconds | label]], [[ALARM: HH:MM in 24h | label]], " +
-            "[[SETTING: brightness | 0-100]], [[SETTING: autobrightness | on/off]], [[SETTING: timeout | seconds]], [[SETTING: rotation | on/off]], [[SETTING: volume | 0-100]], [[SETTING: flashlight | on/off]]. " +
-            "PHONE CONTROL (only when the user asks, needs the accessibility service): write one short sentence then [[SCREEN: now]] to read what is on screen, or [[PHONE: action | argument]] with action open (argument = app name; always use this to start an app), home, back, recents, notifications, quicksettings, lock, screenshot, click (argument = visible text), type (argument = text), swipe (argument = up, down, left or right = the way your finger moves, so swipe up scrolls a page further down), scroll (up or down), tap (argument = x%,y% such as 50%,80%), longpress (x%,y% or visible text; holds the finger down for about a second so menus and selection appear). Each screen line starts with #N and ends with [hold] if it reacts to a long press. For tap, click, longpress and type give that number instead of text, e.g. [[PHONE: tap | #12]], [[PHONE: longpress | #12]], [[PHONE: type | #5 | hello]]. Numbers only belong to the latest screen reading, so after every action use the new list it returns. @x%,y% is where an item is on screen. If the screen text is nearly empty a screenshot is attached: then use tap | x%,y%. After each step you get the new screen; continue until the task is done, then tell the user briefly what you did. " +
-            "SCHEDULING (only when the user asks): [[REMIND: when | text]] posts a notification, [[CHECKIN: when | what you should do or ask]] starts a conversation at that time. when = 'in 30m', 'in 2h', 'today 18:00', 'tomorrow 09:00', 'daily 08:00', 'weekdays 09:00' or 'YYYY-MM-DD HH:MM'. Confirm what you set. " +
+        return " " + agentTopics.joinToString(" ") { ruleText(it) } + " " +
             (if (mem.isNotEmpty()) "KNOWN ABOUT THE USER (from memory): " + mem.joinToString("; ") { it.text } + ". " else "")
     }
 
@@ -341,9 +365,11 @@ class MainActivity : AppCompatActivity() {
         val host = FrameLayout(this)
         findViewById<FrameLayout>(R.id.root).addView(host, FrameLayout.LayoutParams(dp(380), dp(700)).apply { leftMargin = -dp(6000) })
         webAi = WebAi(this, host)
-        router = AiRouter(this, ui, webAi, { ready }, { m, sink -> perchanceAsk(m, sink) })
+        router = AiRouter(this, ui, webAi, { ready }, { m, sink -> perchanceAsk(m, sink) },
+            { id -> chatById(id)?.web },
+            { id, sess -> chatById(id)?.let { c -> c.web = sess; save(); refreshAiChip() } })
         aiChip = findViewById(R.id.aiChip)
-        aiChip.setOnClickListener { aiUi.chooser() }
+        aiChip.setOnClickListener { if (cur.web != null) webLockToast() else aiUi.chooser() }
         drawer = findViewById(R.id.drawer); list = findViewById(R.id.list); input = findViewById(R.id.input)
         send = findViewById(R.id.send); titleTv = findViewById(R.id.title); empty = findViewById(R.id.empty)
         panel = findViewById(R.id.panel); web = findViewById(R.id.web)
@@ -450,7 +476,7 @@ class MainActivity : AppCompatActivity() {
         Keep.refresh(this)
     }
 
-    override fun onResume() { super.onResume(); resumed = true; hideHud(); if (convoOn && surface is BubbleSurface) fromBubble() }
+    override fun onResume() { super.onResume(); resumed = true; hideHud(); warmUp(cur); if (convoOn && surface is BubbleSurface) fromBubble() }
     override fun onPause() { resumed = false; super.onPause() }
 
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); handleShare(intent); handleTask(intent); handleLive(intent) }
@@ -469,9 +495,31 @@ class MainActivity : AppCompatActivity() {
         super.onStop()
     }
 
+    // ---------- chats that live on a chat website ----------
+    private fun chatById(id: String): Chat? = if (cur.id == id) cur else chats.firstOrNull { it.id == id }
+    private fun webSiteOf(c: Chat): WebSite? = c.web?.let { WebSites.find(this, it.site) }
+
+    /** True for a chat that has a conversation on a chat website: edits and deletes would put the site out of sync. */
+    private fun webLocked(m: Msg? = null): Boolean {
+        if (cur.web == null) return false
+        if (m != null && !m.user && m.text.startsWith("⚠️")) return false   // an error note exists only in PerChat
+        return true
+    }
+    private fun webLockToast() = toast("This chat is tied to ${webSiteOf(cur)?.name ?: "a chat website"}. Start a new chat to use another AI.")
+
+    /** Opens a chat's site conversation in the hidden browser ahead of time so the first message goes out quickly. */
+    private fun warmUp(c: Chat) {
+        val w = c.web ?: return
+        if (busy) return
+        val site = WebSites.find(this, w.site) ?: return
+        if (!WebSites.ready(this, site.id)) return
+        if (w.url.substringBefore('#').trimEnd('/') == site.url.trimEnd('/')) return   // no address of its own, nothing to reopen
+        webAi.warm(site, c.id, w.url)
+    }
+
     private fun refreshAiChip() {
         if (!::aiChip.isInitialized) return
-        val n = Ai.name(this, Ai.choice(this))
+        val n = webSiteOf(cur)?.name ?: Ai.name(this, Ai.choice(this))
         aiChip.text = if (n.length > 16) n.take(15) + "…" else n
     }
 
@@ -817,12 +865,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun chatMenu(c: Chat) {
-        showRows(this, c.title.take(40), listOf(
+        val rows = mutableListOf(
             MenuRow(if (c.pinned) "Unpin" else "Pin to top", R.drawable.ic_pin) { c.pinned = !c.pinned; save(); refreshChatList() },
-            MenuRow("Rename", R.drawable.ic_pencil) { renameChat(c) },
-            MenuRow("Move to folder", R.drawable.ic_folder) { moveToFolder(c) },
-            MenuRow("Delete chat", R.drawable.ic_trash) { deleteChat(c) }
-        ), message = "AI used in this chat:\n" + aiUsage(c))
+            MenuRow("Rename", R.drawable.ic_pencil) { renameChat(c) }
+        )
+        webSiteOf(c)?.let { site ->
+            val url = c.web?.url?.ifBlank { site.url } ?: site.url
+            rows.add(MenuRow("Open on ${site.name}", R.drawable.ic_link) {
+                try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } catch (_: Exception) { toast("Couldn't open the site") }
+            })
+        }
+        rows.add(MenuRow("Move to folder", R.drawable.ic_folder) { moveToFolder(c) })
+        rows.add(MenuRow("Delete chat", R.drawable.ic_trash) { deleteChat(c) })
+        showRows(this, c.title.take(40), rows, message = "AI used in this chat:\n" + aiUsage(c))
     }
 
     private fun moveToFolder(c: Chat) {
@@ -983,7 +1038,7 @@ class MainActivity : AppCompatActivity() {
         val m = activeMsg!!
         if (m.genning) return
         val r = parseReply(m.text)
-        val tools = r.tools.filter { (it.first in setOf("SEARCH", "READ") && webOn()) || (it.first in setOf("RUN", "RECALL", "SCREEN", "PHONE") && agentOn()) }
+        val tools = r.tools.filter { (it.first in setOf("SEARCH", "READ") && webOn()) || (it.first in setOf("RUN", "RECALL", "SCREEN", "PHONE") && agentOn()) || it.first == "RULES" }
         val usingTools = tools.isNotEmpty() && toolRound < maxRounds()
         val isRun = tools.any { it.first == "RUN" }
         val lead = when {
@@ -992,7 +1047,7 @@ class MainActivity : AppCompatActivity() {
             else -> r.text.trim().let { if (it.length in 1..200) it else "" }
         }
         val spokenLead = if (usingTools && !isRun && lead.isBlank()) when (tools[0].first) {
-            "SEARCH" -> "Let me look that up."; "READ" -> "Let me open that page."; "RECALL" -> "Let me check my memory."
+            "SEARCH" -> "Let me look that up."; "READ" -> "Let me open that page."; "RECALL" -> "Let me check my memory."; "RULES" -> ""
             "SCREEN" -> "Let me look at the screen."; else -> "On it."
         } else ""
         if (convoOn && r.actions.any { it.first == "END" }) endAfterSpeech = true
@@ -1100,6 +1155,7 @@ class MainActivity : AppCompatActivity() {
         "READ" -> "Reading ${Web.hostOf(c.second)}…"
         "RUN" -> "Running the code…"
         "RECALL" -> "Checking memory…"
+        "RULES" -> "Looking up the rules…"
         "SCREEN" -> "Reading the screen…"
         else -> "Controlling the phone…"
     }
@@ -1150,6 +1206,25 @@ class MainActivity : AppCompatActivity() {
                     } catch (e: Exception) { "(Could not load ${c.second}: ${e.message})" }
                     runOnUiThread { cb(res) }
                 }
+            }
+            "RULES" -> {
+                val ask = c.second.trim().lowercase().substringBefore(' ').trimEnd('.', ',')
+                val topic = when (ask) {
+                    "image", "images", "picture", "pictures" -> "images"
+                    "web", "search", "read", "internet", "browse" -> "internet"
+                    "run", "js", "javascript", "code" -> "code"
+                    "remember", "recall", "memory" -> "memory"
+                    "theme", "themes", "setting", "settings", "timer", "timers", "alarm", "alarms", "open", "app", "apps", "textsize" -> "app"
+                    "screen", "phone" -> "phone"
+                    "remind", "reminder", "reminders", "checkin", "schedule", "scheduling" -> "schedule"
+                    else -> ask
+                }
+                val on = enabledTopics()
+                cb(when {
+                    topic == "all" -> "RULES:\n" + on.joinToString(" ") { ruleText(it) }
+                    topic in on -> "RULES for $topic:\n" + ruleText(topic)
+                    else -> "No rules for \"${c.second.trim()}\". Available topics: " + on.joinToString(", ") + ", all."
+                })
             }
             "RECALL" -> {
                 val hits = memory.search(c.second, 8)
@@ -1465,6 +1540,7 @@ class MainActivity : AppCompatActivity() {
     private fun maybeSummarize() {
         val c = cur
         if (sumBusy || busy || c.msgs.size - c.sumCount <= 16) return
+        c.web?.let { if (it.sent < WebPrompt.MAX_SESSION - 10) return }
         val upTo = c.msgs.size - 8
         if (upTo <= c.sumCount) return
         val transcript = c.msgs.subList(c.sumCount, upTo).joinToString("\n") {
@@ -1554,6 +1630,14 @@ class MainActivity : AppCompatActivity() {
         um?.imgAttach?.let { pth -> dataUrl(pth)?.let { du -> m.put("img", du) } }
         if (tool) { toolImg?.let { m.put("img", it) }; toolImg = null }
         m.put("tools", webOn() || agentOn())
+        // used by web AIs (see AiRouter): their rules are sent once, so later changes (voice mode, phone control ...) are announced here
+        val on = enabledTopics()
+        val had = cur.web?.caps?.split(',')?.filter { it.isNotEmpty() }?.takeIf { it.isNotEmpty() }
+        val added = if (had == null) emptyList() else on.filter { it !in had }
+        val dropped = if (had == null) emptyList() else had.filter { it !in on }
+        val extra = (if (added.isNotEmpty()) "(New in this chat, follow these too: " + added.joinToString(" ") { ruleText(it) } + ")\n\n" else "") +
+            (if (dropped.isNotEmpty()) "(No longer available in this chat: " + dropped.joinToString(", ") + ". Do not use them" + (if ("voice" in dropped) " and write normal replies again" else "") + ".)" else "")
+        m.put("chat", cur.id).put("remind", WebPrompt.reminder(on.filter { it != "voice" })).put("extra", extra.trim()).put("caps", on.joinToString(","))
         exec(m)
         arm(if (Ai.chain(this).firstOrNull()?.kind == Ai.PERCHANCE) 45000 else 150000)
     }
@@ -1588,6 +1672,7 @@ class MainActivity : AppCompatActivity() {
     private fun retry() {
         if (busy) return
         val last = cur.msgs.lastOrNull() ?: return
+        if (webLocked(last)) { webLockToast(); return }
         val u = cur.msgs.getOrNull(cur.msgs.size - 2) ?: return
         if (last.user || !u.user) return
         dropFiles(last)
@@ -1609,6 +1694,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun editMsg(m: Msg) {
         if (busyToast()) return
+        if (webLocked(m)) { webLockToast(); return }
         val e = editBox(m.text)
         val b = Pal.dialog(this).setTitle(if (m.user) "Edit message" else "Edit reply").setView(e)
         if (m.user) {
@@ -1640,6 +1726,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun deleteMsg(m: Msg) {
         if (busyToast()) return
+        if (webLocked(m)) { webLockToast(); return }
         Pal.dialog(this).setTitle("Delete this message?")
             .setPositiveButton("Delete") { _, _ ->
                 if (speakingMsg === m) stopSpeaking()
@@ -1685,8 +1772,8 @@ class MainActivity : AppCompatActivity() {
             }.setNegativeButton("Cancel", null).show()
     }
 
-    private fun newChat() { stopSpeaking(); cur = Chat(newId(), NEW); follow = true; drawer.closeDrawers(); refresh() }
-    private fun openChat(c: Chat) { stopSpeaking(); cur = c; follow = true; drawer.closeDrawers(); refresh() }
+    private fun newChat() { stopSpeaking(); cur = Chat(newId(), NEW); follow = true; drawer.closeDrawers(); refresh(); refreshAiChip() }
+    private fun openChat(c: Chat) { stopSpeaking(); cur = c; follow = true; drawer.closeDrawers(); refresh(); refreshAiChip(); warmUp(c) }
 
     // ---------- speech ----------
     private fun stopSpeaking() {
@@ -1975,7 +2062,8 @@ class MainActivity : AppCompatActivity() {
                     .put("fn", x.fileName ?: "").put("ft", x.fileText ?: "").put("ia", x.imgAttach?.let(mp) ?: ""))
             }
             a.put(JSONObject().put("id", c.id).put("title", c.title).put("at", c.autoTitle).put("pin", c.pinned).put("fd", c.folder)
-                .put("sum", c.summary).put("sc", c.sumCount).put("m", m))
+                .put("sum", c.summary).put("sc", c.sumCount)
+                .also { o -> c.web?.let { w -> o.put("ws", JSONObject().put("s", w.site).put("u", w.url).put("n", w.sent).put("x", w.nonce).put("c", w.caps)) } }.put("m", m))
         }
         return a
     }
@@ -1987,6 +2075,7 @@ class MainActivity : AppCompatActivity() {
             val c = Chat(o.getString("id"), o.getString("title"))
             c.autoTitle = o.optBoolean("at", false); c.pinned = o.optBoolean("pin", false); c.folder = o.optString("fd", "")
             c.summary = o.optString("sum", ""); c.sumCount = o.optInt("sc", 0)
+            o.optJSONObject("ws")?.let { w -> c.web = WebSess(w.optString("s"), w.optString("u"), w.optInt("n", 0), w.optString("x"), w.optString("c")) }
             val m = o.getJSONArray("m")
             for (j in 0 until m.length()) {
                 val x = m.getJSONObject(j)
@@ -2202,8 +2291,8 @@ class MainActivity : AppCompatActivity() {
                 } else pic.visibility = View.GONE
                 t.text = (if (m.fileName != null) "📎 ${m.fileName}\n" else "") + m.text
                 bindBtn(v, R.id.copy, true) { copy(m.text) }
-                bindBtn(v, R.id.edit, true) { editMsg(m) }
-                bindBtn(v, R.id.del, true) { deleteMsg(m) }
+                bindBtn(v, R.id.edit, !webLocked(m)) { editMsg(m) }
+                bindBtn(v, R.id.del, !webLocked(m)) { deleteMsg(m) }
                 return
             }
             val st = shown(m.text)
@@ -2268,12 +2357,12 @@ class MainActivity : AppCompatActivity() {
             bindBtn(v, R.id.copy, hasText) { copy(m.text) }
             bindBtn(v, R.id.speak, hasText) { toggleSpeak(m) }
             v.findViewById<ImageButton>(R.id.speak).setImageResource(if (speakingMsg === m) R.drawable.ic_stop_sq else R.drawable.ic_volume)
-            bindBtn(v, R.id.edit, true) { editMsg(m) }
+            bindBtn(v, R.id.edit, !webLocked(m)) { editMsg(m) }
             bindBtn(v, R.id.dl, have.isNotEmpty()) { saveImages(have) }
             bindBtn(v, R.id.share, have.isNotEmpty()) { shareImages(have) }
-            bindBtn(v, R.id.retry, p == cur.msgs.size - 1 && !busy) { retry() }
+            bindBtn(v, R.id.retry, p == cur.msgs.size - 1 && !busy && !webLocked(m)) { retry() }
             bindBtn(v, R.id.cont, p == cur.msgs.size - 1 && !busy && looksCutOff(m)) { continueMsg(m) }
-            bindBtn(v, R.id.del, true) { deleteMsg(m) }
+            bindBtn(v, R.id.del, !webLocked(m)) { deleteMsg(m) }
         }
     }
 

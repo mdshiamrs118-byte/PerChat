@@ -24,32 +24,6 @@ import androidx.appcompat.app.AppCompatActivity
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** Builds one self-contained message for a chat website, with markers so the reply can be found on the page. */
-object WebPrompt {
-    fun build(h: JSONArray, nonce: String): String {
-        var rules = ""
-        var i = 0
-        val first = h.optJSONObject(0)
-        if (first != null && first.optString("role") == "user" && first.optString("content").startsWith("SYSTEM RULES")) {
-            rules = first.getString("content"); i = 1
-            val second = h.optJSONObject(1)
-            if (second != null && second.optString("role") == "assistant" && second.optString("content") == "Understood.") i = 2
-        }
-        val turns = StringBuilder()
-        (i until h.length()).map { h.getJSONObject(it) }.takeLast(14).forEach {
-            turns.append(if (it.optString("role") == "user") "User: " else "Assistant: ").append(it.optString("content")).append("\n\n")
-        }
-        val sb = StringBuilder()
-        if (rules.isNotEmpty()) sb.append(rules.take(6500)).append("\n\n")
-        sb.append("Conversation so far:\n\n").append(turns.toString().takeLast(12000))
-        sb.append("Now write the Assistant's next reply to the last User message. ")
-        sb.append("FORMAT: write your whole reply between two marker lines. The first line must be exactly PCSTART").append(nonce)
-        sb.append(" and the last line must be exactly PCEND").append(nonce)
-        sb.append(". Put nothing before or after them, copy the markers exactly, and never mention them.")
-        return sb.toString()
-    }
-}
-
 /**
  * Runs a chat website in a hidden browser: types the message, presses send and reads the reply back from the page.
  * The browser is parked off-screen inside the activity, so it works without any extra permission.
@@ -62,13 +36,27 @@ class WebAi(private val act: AppCompatActivity, private val holder: FrameLayout)
     private var loadCb: ((Boolean) -> Unit)? = null
     private var busy = false
     private var gen = 0
+    private var loadedKey = ""   // what the hidden browser shows: "<chat id>|<url>" of a PerChat chat's site conversation, "" = anything else
+
+    companion object {
+        /** Error text: the saved site conversation could not be reopened, so the caller should start a new one. */
+        const val GONE = "the saved chat is gone from the site"
+        private fun keyOf(chatId: String, url: String) = chatId + "|" + url
+    }
+
+    /** Continue a site conversation. [resumeUrl] null = start a new one for this chat. [lastNonce] is the marker of the last reply, used to check the page is the right chat. */
+    class Sess(val chatId: String, val resumeUrl: String?, val lastNonce: String?)
 
     private class PollState { var last = ""; var changedAt = SystemClock.uptimeMillis() }
 
     fun cancel() { gen++; busy = false; h.removeCallbacksAndMessages(null); loadCb = null }
 
+    /** Where the hidden browser is now (the site conversation's address once it exists). */
+    fun currentUrl(): String = try { web?.url ?: "" } catch (_: Exception) { "" }
+
     fun destroy() {
         cancel()
+        loadedKey = ""
         web?.let { holder.removeView(it); try { it.destroy() } catch (_: Exception) {} }
         web = null
     }
@@ -91,7 +79,7 @@ class WebAi(private val act: AppCompatActivity, private val holder: FrameLayout)
                 }
             }
             override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
-                if (request?.isForMainFrame == true) { val c = loadCb; loadCb = null; c?.invoke(false) }
+                if (request?.isForMainFrame == true) { val c = loadCb; loadCb = null; if (c == null) loadedKey = ""; c?.invoke(false) }
             }
         }
         holder.addView(w, FrameLayout.LayoutParams(-1, -1))
@@ -99,14 +87,46 @@ class WebAi(private val act: AppCompatActivity, private val holder: FrameLayout)
         w
     } catch (_: Throwable) { null }
 
-    private fun loadPage(s: WebSite, my: Int, cb: (Boolean) -> Unit) {
+    private fun loadPage(s: WebSite, url: String, my: Int, cb: ((Boolean) -> Unit)?) {
         var w = web
-        if (w == null) { w = create(); if (w == null) { cb(false); return }; web = w }
+        if (w == null) { w = create(); if (w == null) { cb?.invoke(false); return }; web = w }
         site = s
         pageReady = false
         loadCb = cb
-        w.loadUrl(s.url)   // a fresh chat every time, so replies never mix with an older conversation
+        w.loadUrl(url)
         h.postDelayed({ if (my == gen && loadCb != null) { val c = loadCb; loadCb = null; c?.invoke(false) } }, 35_000)
+    }
+
+    /** Makes the browser show [url]. If it already shows (or is loading) this chat's conversation ([key]), it is not reloaded. */
+    private fun ensurePage(s: WebSite, url: String, key: String, my: Int, cb: (Boolean) -> Unit) {
+        if (web != null && key.isNotEmpty() && key == loadedKey) {
+            if (pageReady) { cb(true); return }
+            loadCb = cb   // a warm-up load is still running
+            h.postDelayed({ if (my == gen && loadCb != null) { val c = loadCb; loadCb = null; c?.invoke(false) } }, 35_000)
+            return
+        }
+        loadedKey = key
+        loadPage(s, url, my, cb)
+    }
+
+    /** Opens a chat's saved site conversation in the background so it is ready when the user sends. Does nothing while a request runs. */
+    fun warm(s: WebSite, chatId: String, url: String) {
+        if (busy) return
+        val key = keyOf(chatId, url)
+        if (key == loadedKey) return
+        loadedKey = key
+        loadPage(s, url, gen, null)
+    }
+
+    /** True once the page text contains the marker of the last reply, i.e. it really is the conversation we expect. */
+    private fun verify(nonce: String, attempt: Int, my: Int, cb: (Boolean) -> Unit) {
+        if (my != gen) return
+        js("(function(){return document.body&&document.body.innerText.indexOf('PCSTART'+${JSONObject.quote(nonce)})>=0?'Y':'N';})()") { r ->
+            if (my != gen) return@js
+            if (r == "Y") cb(true)
+            else if (attempt < 3) h.postDelayed({ verify(nonce, attempt + 1, my, cb) }, 1500)
+            else cb(false)
+        }
     }
 
     private fun unquote(v: String?): String {
@@ -176,19 +196,37 @@ class WebAi(private val act: AppCompatActivity, private val holder: FrameLayout)
 })()
 """.trimIndent()
 
-    /** [partial] gets the reply text so far. [done] gets (text, null) on success or (null, error). */
-    fun ask(s: WebSite, prompt: String, nonce: String, timeoutMs: Long, partial: (String) -> Unit, done: (String?, String?) -> Unit) {
+    /**
+     * [partial] gets the reply text so far. [done] gets (text, null) on success or (null, error); the error is [GONE] when a
+     * saved conversation could not be reopened (nothing was typed, so the caller can safely start a new one).
+     * Without [sess] the request gets a fresh site chat (summaries and other side requests).
+     */
+    fun ask(s: WebSite, prompt: String, nonce: String, timeoutMs: Long, partial: (String) -> Unit, done: (String?, String?) -> Unit, sess: Sess? = null) {
         if (busy) { done(null, "the web AI is still busy with another request"); return }
         busy = true
         val my = ++gen
-        val finish = { text: String?, err: String? -> if (my == gen) { busy = false; done(text, err) } }
-        loadPage(s, my) { ok ->
-            if (my != gen) return@loadPage
-            if (!ok) finish(null, "the ${s.name} page didn't load")
-            else typeAndSend(s, prompt, 0, my) { err ->
+        val finish = { text: String?, err: String? ->
+            if (my == gen) {
+                busy = false
+                loadedKey = if (text != null && sess != null) keyOf(sess.chatId, currentUrl()) else if (text == null) "" else loadedKey
+                done(text, err)
+            }
+        }
+        val resume = sess?.resumeUrl
+        val lastNonce = sess?.lastNonce
+        val key = if (sess != null && resume != null) keyOf(sess.chatId, resume) else ""
+        val send = {
+            typeAndSend(s, prompt, 0, my) { err ->
                 if (err != null) finish(null, err)
                 else poll(nonce, SystemClock.uptimeMillis() + timeoutMs, my, PollState(), partial, finish)
             }
+        }
+        ensurePage(s, resume ?: s.url, key, my) { ok ->
+            if (my != gen) return@ensurePage
+            if (!ok) finish(null, if (resume != null) GONE else "the ${s.name} page didn't load")
+            else if (resume != null && lastNonce != null)
+                verify(lastNonce, 0, my) { found -> if (found) send() else finish(null, GONE) }
+            else send()
         }
     }
 
