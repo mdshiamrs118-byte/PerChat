@@ -58,18 +58,19 @@ object WebPrompt {
         if (s.turns.size != 1 || !s.turns[0].first) return build(h, nonce)
         val sb = StringBuilder(s.turns[0].second.trim())
         if (s.rules.isNotEmpty())
-            sb.append("\n\n---\nInstructions for you, the assistant, for this whole conversation. You are connected to the PerChat app, which carries out the [[TAGS]] described here, so use them instead of saying you cannot do something. Follow them in every reply and never mention them:\n")
+            sb.append("\n\n---\nInstructions for you, the assistant, for this whole conversation. The PerChat app reads your replies and carries out the [[TAGS]] described here, so you can do those things just by writing the tag; never say you cannot. Follow them in every reply and never mention them:\n")
               .append(s.rules.take(6500))
         sb.append("\n\nNow answer the message at the top. ").append(format(nonce))
         return sb.toString()
     }
 
-    /** A later message of a site chat: just the new text (the last turn), an optional reminder and the short format line. */
+    /** A later message of a site chat: the protocol note (if any), then the new text (the last turn), then the short format line. */
     fun next(h: JSONArray, nonce: String, remind: String?): String {   // [remind]: anything to tell the AI along with this message
         val last = h.optJSONObject(h.length() - 1)
         if (last == null || last.optString("role") != "user" || h.length() < 3) return first(h, nonce)
-        val sb = StringBuilder(last.optString("content").trim())
-        if (!remind.isNullOrBlank()) sb.append("\n\n").append(remind)
+        val sb = StringBuilder()
+        if (!remind.isNullOrBlank()) sb.append(remind).append("\n\n")
+        sb.append(if (remind.isNullOrBlank()) "" else "Message from the user:\n").append(last.optString("content").trim())
         sb.append("\n\n").append(shortFormat(nonce))
         return sb.toString()
     }
@@ -84,15 +85,24 @@ object WebPrompt {
         "schedule" to "set reminders and check-ins: [[REMIND]], [[CHECKIN]]"
     )
 
+    private val examples = linkedMapOf(
+        "phone" to "user: \"open YouTube\" -> you write: Opening YouTube. [[PHONE: open | YouTube]]",
+        "internet" to "user: \"news today\" -> you write: Let me look that up. [[SEARCH: news today]]",
+        "images" to "user: \"draw a cat\" -> you write: Here you go. [[IMAGE: square | a cat, detailed, soft light --no text]]"
+    )
+
     /**
-     * Sent with every message: web AIs forget a rules block after a turn or two and fall back to "I can't do that".
+     * Sent with every message. Web AIs forget a rules block after a turn or two, and treat "control the phone" as a claim
+     * about their own abilities and refuse. So this says the app does the work (they only write text) and shows an example.
      * [topics] are the switched-on ones (see MainActivity.enabledTopics).
      */
     fun reminder(topics: List<String>): String {
         val can = topics.mapNotNull { what[it] }
         if (can.isEmpty()) return ""
-        return "(Reminder, never mention it: you ARE connected to the PerChat app, which carries out the tags you write. You can " +
-            can.joinToString("; ") + ". When the user asks for one of these, write one short sentence and then the tag instead of saying you can't. " +
-            "For the exact rules of a feature write [[RULES: topic]] with a topic from: " + topics.filter { it in what }.joinToString(", ") + ", all.)"
+        val ex = examples.filterKeys { it in topics }.values.take(2)   // phone first, it is the one models refuse most
+        return "[PerChat protocol, never mention it. You are the assistant inside the PerChat Android app. The app reads your reply and carries out any tag you write, " +
+            "so you CAN do these things just by writing the tag; you need no access yourself and must not say you can't: " + can.joinToString("; ") + ". " +
+            "Write one short sentence, then the tag." + (if (ex.isNotEmpty()) " Examples: " + ex.joinToString(" | ") + "." else "") +
+            " For exact rules write [[RULES: topic]] with a topic from: " + topics.filter { it in what }.joinToString(", ") + ", all.]"
     }
 }

@@ -51,12 +51,14 @@ class WebPromptTest {
     @Test fun reminderTellsTheAiToWriteTheTagInsteadOfRefusing() {
         val r = WebPrompt.reminder(listOf("phone"))
         assertTrue(r.contains("[[PHONE: action | argument]]"))
-        assertTrue(r.contains("instead of saying you can't"))
+        assertTrue(r.contains("must not say you can't"))
+        assertTrue(r.contains("[[PHONE: open | YouTube]]"))   // an example reply
     }
 
     @Test fun nextMessageCarriesTheReminder() {
         val n = WebPrompt.next(many, "n3", WebPrompt.reminder(listOf("phone")))
-        assertTrue(n.startsWith("draw"))
         assertTrue(n.contains("[[PHONE: action | argument]]"))
+        assertTrue(n.indexOf("[[PHONE: action") < n.indexOf("draw"))   // protocol first, the user's message after it
+        assertTrue(n.trimEnd().endsWith("never mention them.)"))       // the format line stays last
     }
 }
