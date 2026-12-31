@@ -87,28 +87,41 @@ class CodeCards(
 
     private fun isPage(path: String) = path.endsWith(".html", true) || path.endsWith(".htm", true)
 
-    /** Fills [box] with one card per file; [current] finds a card again for the full-screen view. */
+    // the parts of a card that change while a file is being written
+    private class Parts(val key: String, val head: TextView, val sub: TextView, val code: TextView) { var seen = "" }
+
+    /** Fills [box] with one card per file; [current] finds a card again for its buttons and the full-screen view. */
     fun show(box: LinearLayout, owner: Any, cards: List<FileCard>, current: (Int) -> FileCard?) {
         box.visibility = if (cards.isEmpty()) View.GONE else View.VISIBLE
         while (box.childCount > cards.size) box.removeViewAt(box.childCount - 1)
         cards.forEachIndexed { i, c ->
-            val key = "${c.kind}|${c.path}|${c.body.length}|${c.edits.sumOf { it.old.length + it.new.length }}|${c.live}|${c.status}|${Pal.stamp}|$i|${System.identityHashCode(owner)}"
-            if (box.getChildAt(i)?.tag == key) return@forEachIndexed
-            val card = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL; background = Pal.round(Pal.mix(Pal.text, Pal.bg, 0.05f), 12, if (c.live) Pal.accent else Pal.stroke, 1) }
-            val head = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(8), dp(12), dp(2)) }
-            head.addView(label(title(c), 13.5f, Pal.text).apply { typeface = Typeface.DEFAULT_BOLD })
-            head.addView(label(subtitle(c), 12f, Pal.dim))
-            card.addView(head)
-            val code = codeView(11.5f).apply { text = render(c, 12); setOnClickListener { full(i, current) } }
-            card.addView(HorizontalScrollView(a).apply { isHorizontalScrollBarEnabled = false; addView(code) })
-            val row = LinearLayout(a).apply { gravity = Gravity.END; setPadding(dp(4), 0, dp(4), 0) }
-            row.addView(chip("Full screen") { full(i, current) })
-            if (c.kind != "EDIT") row.addView(chip("Copy") { copy(c.body) })
-            if (!c.live && isPage(c.path)) row.addView(chip("▶ Play") { play(c.path) })
-            card.addView(row)
-            card.tag = key
-            if (i < box.childCount) box.removeViewAt(i)
-            box.addView(card, i, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+            // a card is only built anew when it becomes a different one; while writing, just its text moves
+            val key = "${c.kind}|${c.path}|${c.live}|${Pal.stamp}|$i|${System.identityHashCode(owner)}"
+            var parts = box.getChildAt(i)?.tag as? Parts
+            if (parts == null || parts.key != key) {
+                val card = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL; background = Pal.round(Pal.mix(Pal.text, Pal.bg, 0.05f), 12, if (c.live) Pal.accent else Pal.stroke, 1) }
+                val head = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(8), dp(12), dp(2)) }
+                val name = label("", 13.5f, Pal.text).apply { typeface = Typeface.DEFAULT_BOLD }
+                val sub = label("", 12f, Pal.dim)
+                head.addView(name); head.addView(sub)
+                card.addView(head)
+                val code = codeView(11.5f).apply { setOnClickListener { full(i, current) } }
+                card.addView(HorizontalScrollView(a).apply { isHorizontalScrollBarEnabled = false; addView(code) })
+                val row = LinearLayout(a).apply { gravity = Gravity.END; setPadding(dp(4), 0, dp(4), 0) }
+                row.addView(chip("Full screen") { full(i, current) })
+                if (c.kind != "EDIT") row.addView(chip("Copy") { current(i)?.let { copy(it.body) } })
+                if (!c.live && isPage(c.path)) row.addView(chip("▶ Play") { play(c.path) })
+                card.addView(row)
+                parts = Parts(key, name, sub, code)
+                card.tag = parts
+                if (i < box.childCount) box.removeViewAt(i)
+                box.addView(card, i, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+            }
+            val seen = "${c.body.length}|${c.edits.sumOf { it.old.length + it.new.length }}|${c.status}"
+            if (parts.seen != seen) {
+                parts.seen = seen
+                parts.head.text = title(c); parts.sub.text = subtitle(c); parts.code.text = render(c, 12)
+            }
         }
     }
 

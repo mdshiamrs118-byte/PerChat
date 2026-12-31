@@ -275,7 +275,7 @@ class MainActivity : AppCompatActivity() {
         line("Plan · ${msg.plan.count { it.done }} of ${msg.plan.size} done", Pal.dim, 12.5f)
         val now = msg.plan.indexOfFirst { !it.done }
         msg.plan.forEachIndexed { i, s ->
-            val working = msg.loading && i == now
+            val working = writingNow(msg) && i == now
             line((if (s.done) "✓  " else if (working) "▶  " else "○  ") + s.text, if (s.done) Pal.dim else if (working) Pal.accent else Pal.text)
         }
         if (last && !busy && now >= 0) line("Continue the plan  →", Pal.accent).apply {
@@ -297,8 +297,11 @@ class MainActivity : AppCompatActivity() {
     private fun readWorkspace(path: String) = try { workspace.text(path) } catch (_: Exception) { null }
 
     // saved cards of a reply, plus the files it is writing right now
+    // "loading" ends with the first words that arrive, so it can't tell whether the reply is still being written
+    private fun writingNow(msg: Msg) = msg.loading || busy && msg === activeMsg
+
     private fun cardsOf(msg: Msg): List<FileCard> =
-        if (msg.loading && msg.text.contains("[[")) msg.cards + FileOps.live(msg.text) { readWorkspace(it) } else msg.cards.toList()
+        if (writingNow(msg) && msg.text.contains("[[")) msg.cards + FileOps.live(msg.text) { readWorkspace(it) } else msg.cards.toList()
 
     private fun showFiles() {
         filesUi = WorkspaceUi(this, fileAgent,
