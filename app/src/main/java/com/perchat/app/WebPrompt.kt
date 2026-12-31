@@ -42,7 +42,7 @@ object WebPrompt {
         val turns = StringBuilder()
         s.turns.takeLast(14).forEach { turns.append(if (it.first) "User: " else "Assistant: ").append(it.second).append("\n\n") }
         val sb = StringBuilder()
-        if (s.rules.isNotEmpty()) sb.append(s.rules.take(9000)).append("\n\n")
+        if (s.rules.isNotEmpty()) sb.append(s.rules.take(16000)).append("\n\n")
         sb.append("Conversation so far:\n\n").append(turns.toString().takeLast(12000))
         sb.append("Now write the Assistant's next reply to the last User message. ")
         sb.append(format(nonce))
@@ -59,7 +59,7 @@ object WebPrompt {
         val sb = StringBuilder(s.turns[0].second.trim())
         if (s.rules.isNotEmpty())
             sb.append("\n\n---\nInstructions for you, the assistant, for this whole conversation. The PerChat app reads your replies and carries out the [[TAGS]] described here, so you can do those things just by writing the tag; never say you cannot. Follow them in every reply and never mention them:\n")
-              .append(s.rules.take(9000))
+              .append(s.rules.take(16000))
         sb.append("\n\nNow answer the message at the top. ").append(format(nonce))
         return sb.toString()
     }
@@ -80,6 +80,7 @@ object WebPrompt {
         "internet" to "search the web: [[SEARCH: query]] or open a page: [[READ: url]]",
         "code" to "run JavaScript: [[RUN: js]]",
         "memory" to "remember things: [[REMEMBER: fact]], [[RECALL: topic]]",
+        "files" to "create and edit real files and projects in your own folder: [[RULES: files]] shows how, then [[WRITE: path]] ... [[/WRITE]] and [[FS: list]]",
         "themes" to "change how the app looks: [[THEME: name]] or design your own: [[RULES: themes]] then [[NEWTHEME: ...]]",
         "app" to "change the app: [[TEXTSIZE]], [[OPEN]], [[TIMER]], [[ALARM]], [[SETTING]]",
         "phone" to "control the user's phone (open apps, tap, type, swipe, scroll): [[SCREEN: now]] and [[PHONE: action | argument]]",

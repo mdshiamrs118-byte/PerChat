@@ -17,12 +17,14 @@ jobs:
           mkdir -p app/src/main
           tar -xjf sherpa.tar.bz2 -C app/src/main ./jniLibs/arm64-v8a ./jniLibs/armeabi-v7a
           find app/src/main/jniLibs -name README.md -delete
+      - name: Fetch syntax-check grammars
+        run: ./scripts/fetch-grammars.sh
       - run: gradle testDebugUnitTest --no-daemon
       - run: gradle assembleRelease --no-daemon
         env:
-          VERSION_CODE: "37"   # above the last published build, below the next one on main
+          VERSION_CODE: "39"   # above the last published build (38), not above the next one on main
       - uses: actions/upload-artifact@v4
         with:
-          name: PerChat-theme-remodel
+          name: PerChat-agent
           path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error

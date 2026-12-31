@@ -1,7 +1,7 @@
 package com.perchat.app
 
 /** Splits an AI reply into visible text, images, title, and [[TAG: ...]] tool calls / actions. Pure Kotlin so it can be unit-tested. */
-class Parsed(val text: String, val pics: List<Pic>, val title: String?, val tools: List<Pair<String, String>> = emptyList(), val actions: List<Pair<String, String>> = emptyList())
+class Parsed(val text: String, val pics: List<Pic>, val title: String?, val tools: List<Pair<String, String>> = emptyList(), val actions: List<Pair<String, String>> = emptyList(), val files: List<FileOp> = emptyList())
 
 object ReplyParser {
     val tagRe = Regex("""\[\[\s*(IMAGE|TITLE|SEARCH|READ|RUN|RECALL|SCREEN|PHONE|REMEMBER|NEWTHEME|THEME|TEXTSIZE|OPEN|TIMER|ALARM|REMIND|CHECKIN|SETTING|END|RULES)\s*:\s*(.*?)\s*\]\]""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
@@ -11,7 +11,9 @@ object ReplyParser {
     val loopKinds = setOf("SEARCH", "READ", "RUN", "RECALL", "SCREEN", "PHONE", "RULES")
     val actionKinds = setOf("REMEMBER", "NEWTHEME", "THEME", "TEXTSIZE", "OPEN", "TIMER", "ALARM", "REMIND", "CHECKIN", "SETTING", "END")
 
-    fun parse(t: String): Parsed {
+    fun parse(reply: String): Parsed {
+        // file blocks come out first, so tags inside a file's content are left alone
+        val (files, t) = FileOps.extract(reply)
         val pics = mutableListOf<Pic>()
         val tools = mutableListOf<Pair<String, String>>()
         val actions = mutableListOf<Pair<String, String>>()
@@ -43,6 +45,6 @@ object ReplyParser {
         if (pics.isEmpty() && (s.contains("text2im") || (s.trimStart().startsWith("{") && s.contains("\"prompt\"")))) {
             jsonRe.find(s)?.let { pics.add(Pic(null, it.groupValues[1].replace("\\\"", "\"").replace("\\n", " ").trim(), "square")); s = "" }
         }
-        return Parsed(s.trim(), pics, title, tools, actions)
+        return Parsed(s.trim(), pics, title, tools, actions, files)
     }
 }

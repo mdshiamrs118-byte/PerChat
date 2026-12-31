@@ -1,0 +1,129 @@
+package com.perchat.app
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+import kotlin.io.path.createTempDirectory
+
+class AgentTest {
+    private fun ws(): Workspace {
+        val d = createTempDirectory("ws").toFile()
+        return Workspace(File(d, "w"), File(d, "h"))
+    }
+
+    private fun refused(block: () -> Unit) = try { block(); false } catch (_: IllegalArgumentException) { true }
+
+    @Test fun pathsCannotLeaveTheWorkspace() {
+        val w = ws()
+        assertTrue(refused { w.write("../x.txt", "a") })
+        assertTrue(refused { w.write("a/../../x.txt", "a") })
+        assertTrue(refused { w.delete("") })
+        w.write("/etc/passwd", "mine")                       // becomes a file inside the workspace
+        assertTrue(File(w.root, "etc/passwd").isFile)
+    }
+
+    @Test fun editNeedsOneExactMatchAndIsAllOrNothing() {
+        val w = ws()
+        w.write("a.py", "x = 1\ny = 1\nz = 3   \n")
+        assertTrue(refused { w.edit("a.py", listOf("= 1" to "= 2")) })
+        assertTrue(refused { w.edit("a.py", listOf("x = 1" to "x = 9", "nope" to "")) })
+        assertEquals("x = 1\ny = 1\nz = 3   \n", w.text("a.py"))
+        w.edit("a.py", listOf("x = 1\n" to "x = 5\n", "z = 3\n" to "z = 4\n"))
+        assertEquals("x = 5\ny = 1\nz = 4\n", w.text("a.py"))
+    }
+
+    @Test fun undoBringsBackOverwrittenMovedAndDeletedThings() {
+        val w = ws()
+        w.write("p/a.txt", "one"); w.write("p/a.txt", "two")
+        w.undo("p/a.txt"); assertEquals("one", w.text("p/a.txt"))
+        w.delete("p"); w.undo("p"); assertEquals("one", w.text("p/a.txt"))
+        w.move("p/a.txt", "b.txt"); w.undo("p/a.txt"); assertEquals("one", w.text("p/a.txt"))
+        w.write("new.txt", "n"); w.undo("new.txt"); assertFalse(w.file("new.txt").exists())
+    }
+
+    @Test fun zipRoundTripAndHostileEntries() {
+        val w = ws()
+        w.write("site/index.html", "<p>hi</p>"); w.write("site/js/a.js", "let a")
+        val out = ByteArrayOutputStream(); w.zip("site", out)
+        val dir = w.importZip("", "copy.zip", ByteArrayInputStream(out.toByteArray()))
+        assertEquals("let a\n".trim(), w.text("$dir/js/a.js"))
+        val evil = ByteArrayOutputStream()
+        ZipOutputStream(evil).use { it.putNextEntry(ZipEntry("../../evil.txt")); it.write(1); it.closeEntry() }
+        w.importZip("", "evil.zip", ByteArrayInputStream(evil.toByteArray()))
+        assertFalse(File(w.root.parentFile, "evil.txt").exists())
+    }
+
+    @Test fun fileTagsAreReadInOrderAndContentIsNotReadAsTags() {
+        val reply = "Making it.\n[[FS: mkdir | p]]\n[[WRITE: p/a.js]]\n```js\nconst a = b[c[0]]; // [[IMAGE: square | no]]\n```\n[[/WRITE]]\n" +
+            "[[EDIT: p/a.js]]\n[[FIND]]\nconst a\n[[REPLACE]]\nlet a\n[[/EDIT]]\n[[FS: check | p]]"
+        val (ops, text) = FileOps.extract(reply)
+        assertEquals(listOf("MKDIR", "WRITE", "EDIT", "CHECK"), ops.map { it.op })
+        assertEquals("const a = b[c[0]]; // [[IMAGE: square | no]]\n", ops[1].content)
+        assertEquals(listOf("const a\n" to "let a\n"), ops[2].edits)
+        assertEquals("Making it.", text.trim())
+        val r = ReplyParser.parse(reply)
+        assertTrue(r.pics.isEmpty())
+        assertEquals(4, r.files.size)
+        assertEquals("Making it.", r.text)
+    }
+
+    @Test fun cutOffBlocksAreNotWritten() {
+        val (ops, text) = FileOps.extract("Here.\n[[WRITE: a.py]]\nprint(1")
+        assertEquals("BROKEN", ops.single().op)
+        assertEquals("Here.", text.trim())
+        assertEquals("a.py", FileOps.writing("x [[WRITE: a.py]]\nabc"))
+        assertNull(FileOps.writing("x [[WRITE: a.py]]\nabc\n[[/WRITE]]"))
+    }
+
+    @Test fun websiteCopyButtonsAreDropped() {
+        assertEquals("print(1)\n", FileOps.unfence("\npython\nCopy code\nprint(1)\n"))
+    }
+
+    @Test fun agentWritesThenReportsSyntax() {
+        val w = ws()
+        val agent = FileAgent(w, { path, text, done -> done(SyntaxCheck.local(SyntaxCheck.language(path), text)!!) }, { _, d -> d("") })
+        var out: FileAgent.Done? = null
+        agent.run(FileOp("WRITE", listOf("c.json"), "{\"a\": 1,}\n")) { out = it }
+        assertTrue(out!!.result.contains("trailing comma"))
+        agent.run(FileOp("READ", listOf("../secret"))) { out = it }
+        assertTrue(out!!.result.startsWith("FAILED"))
+        agent.run(FileOp("CHECK", listOf(""))) { out = it }
+        assertTrue(out!!.result.contains("1 with problems"))
+    }
+
+    @Test fun jsonXmlHtmlCsv() {
+        assertNull(SyntaxCheck.json("""{"a":[1,-2.5e3,true,null,"\u00e9\n"],"b":{}}"""))
+        listOf("{'a':1}", "[1,]", "{\"a\" 1}", "01", "[1] x", "\"abc", "").forEach { assertNotNull(it, SyntaxCheck.json(it)) }
+        assertEquals(3, SyntaxCheck.json("{\n\"a\": 1,\n}")!!.line)
+        assertNull(SyntaxCheck.xml("<?xml version=\"1.0\"?><a><b x=\"1\"/></a>"))
+        assertEquals(2, SyntaxCheck.xml("<a>\n<b></a>")!!.line)
+        assertTrue(SyntaxCheck.html("<!doctype html><ul><li>a<li>b</ul><br><p>x<div title='>'>y</div><script>if(a<b){}</script> 1 < 2").isEmpty())
+        assertFalse(SyntaxCheck.html("<div><span></div>").isEmpty())
+        assertFalse(SyntaxCheck.html("<div>").isEmpty())
+        assertEquals(listOf("javascript", "css"), SyntaxCheck.embedded("<script>a()</script>\n<style>a{}</style><script type=\"text/template\"><x></script>").map { it.first })
+        assertTrue(SyntaxCheck.local("csv", "a,b\n\"1,\n2\",3\n")!!.ok)
+        assertFalse(SyntaxCheck.local("csv", "a,b\n1\n")!!.ok)
+    }
+
+    @Test fun bracketsAreNotFooledByStringsAndComments() {
+        assertNull(SyntaxCheck.brackets("kotlin", "fun f() { val s = \"}{ \${ if (a) \"(\" else \"\" }\" /* ( /* ) */ */ // ]\n val c = '{' }"))
+        assertNotNull(SyntaxCheck.brackets("kotlin", "fun f() { g(1 }"))
+        assertNotNull(SyntaxCheck.brackets("kotlin", "val s = \"abc\n"))
+    }
+
+    @Test fun thisAppsOwnKotlinPassesTheBracketCheck() {
+        val dir = File("src/main/java/com/perchat/app").takeIf { it.isDirectory } ?: File("app/src/main/java/com/perchat/app")
+        dir.listFiles()?.forEach { f ->
+            val i = SyntaxCheck.brackets("kotlin", f.readText())
+            assertNull("${f.name}:${i?.line} ${i?.msg}", i)
+        }
+    }
+}

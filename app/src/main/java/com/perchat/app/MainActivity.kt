@@ -132,7 +132,7 @@ class MainActivity : AppCompatActivity() {
     private var segNow = -1
     private var lastCap = ""
     private val segSpans = mutableListOf<Pair<Int, Int>>()
-    private fun maxRounds() = prefs.getInt("max_rounds", 5).coerceIn(1, 100)
+    private fun maxRounds() = prefs.getInt("max_rounds", 15).coerceIn(1, 100)
     private var typedTurn = false
     private var micAction: (() -> Unit)? = null
     private val micPerm = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
@@ -200,6 +200,49 @@ class MainActivity : AppCompatActivity() {
     private var resumed = false
     private val memory by lazy { MemoryDb(this) }
     private val sandbox by lazy { Sandbox(this, ui) }
+
+    // ---------- the AI's own files ----------
+    private val workspace by lazy { Workspace(File(filesDir, "workspace"), File(filesDir, "workspace_history")) }
+    private val checker by lazy { GrammarChecker(this, ui) }
+    private val fileAgent by lazy { FileAgent(workspace, { p, t, done -> checker.check(p, t, done) }, { code, done -> sandbox.run(code) { done(it) } }) }
+    private var importDir = ""
+    private var importDone: (() -> Unit)? = null
+    private var zipPath = ""
+    private val importIn = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris -> if (uris.isNotEmpty()) importFiles(uris) }
+    private val zipOut = registerForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        if (uri != null) thread {
+            try {
+                workspace.zip(zipPath, contentResolver.openOutputStream(uri) ?: throw IllegalStateException("Can't write there"))
+                runOnUiThread { toast("Saved") }
+            } catch (e: Exception) { runOnUiThread { toast("Couldn't save: ${e.message}") } }
+        }
+    }
+
+    private fun importFiles(uris: List<Uri>) {
+        val dir = importDir
+        thread {
+            var n = 0
+            var error = ""
+            uris.forEach { uri ->
+                try {
+                    var name = "file"
+                    contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) name = c.getString(0) ?: name }
+                    val input = contentResolver.openInputStream(uri) ?: throw IllegalStateException("can't read it")
+                    input.use { if (name.endsWith(".zip", true)) workspace.importZip(dir, name, it) else workspace.importFile(dir, name, it) }
+                    n++
+                } catch (e: Exception) { error = e.message ?: e.javaClass.simpleName }
+            }
+            runOnUiThread { toast(if (error.isEmpty()) "Imported $n item(s)" else "Imported $n, failed: $error"); importDone?.invoke() }
+        }
+    }
+
+    private fun showFiles() {
+        WorkspaceUi(this, fileAgent,
+            { dir, done -> importDir = dir; importDone = done; importIn.launch(arrayOf("*/*")) },
+            { path, name -> zipPath = path; zipOut.launch(name) },
+            { f -> shareFile(f) }
+        ).show()
+    }
     private val notifPerm = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
     private fun agentOn() = prefs.getBoolean("agent_on", true)
     private fun confirmOn() = prefs.getBoolean("confirm_phone", true)
@@ -229,6 +272,14 @@ class MainActivity : AppCompatActivity() {
             "app" ->
                 "APP CONTROL (only when the user asks): [[TEXTSIZE: 80-150]], [[OPEN: app name or https link]], [[TIMER: seconds | label]], [[ALARM: HH:MM in 24h | label]], " +
                 "[[SETTING: brightness | 0-100]], [[SETTING: autobrightness | on/off]], [[SETTING: timeout | seconds]], [[SETTING: rotation | on/off]], [[SETTING: volume | 0-100]], [[SETTING: flashlight | on/off]]."
+            "files" ->
+                "FILES: you have your own folder on this phone and can build real projects in it. Use it whenever the user wants files, code, a project, a website or app, or changes to their imported files. " +
+                "Create or replace a file with its complete content inside a code block, exactly like this:\n[[WRITE: project/path.ext]]\n```\nfile content\n```\n[[/WRITE]]\n" +
+                "[[APPEND: path]] ... [[/APPEND]] adds to the end (use it to send a long file in parts). Change part of a file with:\n[[EDIT: path]]\n[[FIND]]\n```\nexact old lines\n```\n[[REPLACE]]\n```\nnew lines\n```\n[[/EDIT]]\n" +
+                "Other actions: [[FS: list | folder]], [[FS: read | path]] or [[FS: read | path | 20-80]], [[FS: search | text]], [[FS: mkdir | folder]], [[FS: move | from | to]], [[FS: copy | from | to]], [[FS: delete | path]], [[FS: undo | path]], [[FS: check | path or folder]], [[FS: run | file.js]]. " +
+                "You can use several in one reply and you get the results back. Every write and edit is syntax-checked automatically: fix reported problems before saying you are done. " +
+                "Read a file before editing it, never claim something was saved unless the result says so, and finish with a short summary of what you made (the user sees the files under Tools > AI files). " +
+                workspace.list("", 40)
             "themes" ->
                 "THEMES (when the user asks to change the look, colours or theme): [[THEME: name]] switches to one of: " + Pal.all(prefs).joinToString(", ") { it.name } +
                 ". You can also design a brand new theme of your own, which is applied and saved: " + ThemeSpec.HELP +
@@ -240,7 +291,7 @@ class MainActivity : AppCompatActivity() {
             else -> ""
     }
 
-    private val agentTopics = listOf("code", "memory", "app", "phone", "schedule")
+    private val agentTopics = listOf("files", "code", "memory", "app", "phone", "schedule")
 
     /** The topics that are switched on right now. */
     private fun enabledTopics(): List<String> = listOf("images", "themes") + (if (webOn()) listOf("internet") else emptyList()) +
@@ -267,6 +318,7 @@ class MainActivity : AppCompatActivity() {
         var r = if (i >= 0) t.substring(0, i) else t
         if (r.endsWith("[")) r = r.dropLast(1)
         if (r.trimStart().startsWith("{") && r.contains("\"action\"")) r = ""
+        FileOps.writing(t)?.let { return (r.trimEnd() + "\n\n✍️ Writing $it…").trim() }
         return r.trimEnd()
     }
 
@@ -401,6 +453,7 @@ class MainActivity : AppCompatActivity() {
         }
         findViewById<View>(R.id.newFolder).setOnClickListener { newFolderPopup() }
         findViewById<View>(R.id.toolsBtn).setOnClickListener { showTools() }
+        findViewById<View>(R.id.filesBtn).setOnClickListener { showFiles() }
         findViewById<RecyclerView>(R.id.chatList).apply { layoutManager = LinearLayoutManager(this@MainActivity); adapter = chatAdapter }
 
         // greeting + suggestions
@@ -787,6 +840,9 @@ class MainActivity : AppCompatActivity() {
                 val out = contentResolver.openOutputStream(uri) ?: throw IllegalStateException("Can't write there")
                 ZipOutputStream(out.buffered()).use { z ->
                     z.putNextEntry(ZipEntry("chats.json")); z.write(json.toByteArray(Charsets.UTF_8)); z.closeEntry()
+                    workspace.root.walkTopDown().filter { it.isFile }.forEach { f ->
+                        z.putNextEntry(ZipEntry("workspace/" + workspace.rel(f))); f.inputStream().use { it.copyTo(z) }; z.closeEntry()
+                    }
                     names.forEach { nm ->
                         val f = File(filesDir, nm)
                         if (f.exists()) { z.putNextEntry(ZipEntry("files/$nm")); f.inputStream().use { it.copyTo(z) }; z.closeEntry(); n++ }
@@ -808,6 +864,11 @@ class MainActivity : AppCompatActivity() {
                         val nm = File(e.name).name
                         if (e.name == "chats.json") json = z.readBytes().toString(Charsets.UTF_8)
                         else if (e.name.startsWith("files/") && nm.isNotEmpty()) File(filesDir, nm).outputStream().use { o -> z.copyTo(o) }
+                        else if (e.name.startsWith("workspace/") && !e.isDirectory) try {
+                            val f = workspace.file(e.name.removePrefix("workspace/"))
+                            // never overwrite what is there now
+                            if (!f.exists()) { f.parentFile?.mkdirs(); f.outputStream().use { o -> z.copyTo(o) } }
+                        } catch (_: IllegalArgumentException) {}
                         e = z.nextEntry
                     }
                 }
@@ -931,6 +992,7 @@ class MainActivity : AppCompatActivity() {
         drawer.closeDrawers()
         fun onoff(b: Boolean) = if (b) "ON" else "OFF"
         showRows(this, "Tools", listOf(
+            MenuRow("AI files (projects)", R.drawable.ic_folder) { showFiles() },
             MenuRow("AI models: " + Ai.name(this, Ai.choice(this)), R.drawable.ic_chat) { aiUi.manage() },
             MenuRow("Internet access: " + onoff(webOn()), R.drawable.ic_link) {
                 prefs.edit().putBoolean("web_on", !webOn()).apply()
@@ -1049,14 +1111,18 @@ class MainActivity : AppCompatActivity() {
         if (m.genning) return
         val r = parseReply(m.text)
         val tools = r.tools.filter { (it.first in setOf("SEARCH", "READ") && webOn()) || (it.first in setOf("RUN", "RECALL", "SCREEN", "PHONE") && agentOn()) || it.first == "RULES" }
-        val usingTools = tools.isNotEmpty() && toolRound < maxRounds()
-        val isRun = tools.any { it.first == "RUN" }
+        val files = if (agentOn()) r.files else emptyList()
+        val wanted = tools.isNotEmpty() || files.isNotEmpty()
+        val usingTools = wanted && toolRound < maxRounds()
+        if (files.isNotEmpty() && !usingTools) m.notes.add("Step limit reached: ${files.size} file action(s) were not done. Say “continue”, or raise Tools > Max AI steps.")
+        if (r.files.isNotEmpty() && !agentOn()) m.notes.add("File actions were skipped because Agent tools are off.")
+        val isRun = tools.any { it.first == "RUN" } || files.isNotEmpty()
         val lead = when {
             !usingTools -> ""
             isRun -> r.text.trim()
             else -> r.text.trim().let { if (it.length in 1..200) it else "" }
         }
-        val spokenLead = if (usingTools && !isRun && lead.isBlank()) when (tools[0].first) {
+        val spokenLead = if (usingTools && !isRun && lead.isBlank() && tools.isNotEmpty()) when (tools[0].first) {
             "SEARCH" -> "Let me look that up."; "READ" -> "Let me open that page."; "RECALL" -> "Let me check my memory."; "RULES" -> ""
             "SCREEN" -> "Let me look at the screen."; else -> "On it."
         } else ""
@@ -1078,9 +1144,9 @@ class MainActivity : AppCompatActivity() {
         }
         if (usingTools) {
             r.title?.let { t -> activeChat?.let { c -> if (c.autoTitle && t.isNotBlank()) { c.title = t; c.autoTitle = false } } }
-            runTools(m, tools, lead.ifBlank { spokenLead }, m.text); return
+            runTools(m, tools, files, lead.ifBlank { spokenLead }, m.text); return
         }
-        m.text = if (r.text.isBlank() && r.tools.isNotEmpty() && r.pics.isEmpty()) "I couldn't finish that. Try rephrasing your request." else r.text
+        m.text = if (r.text.isBlank() && (r.tools.isNotEmpty() || r.files.isNotEmpty()) && r.pics.isEmpty()) "I couldn't finish that. Try rephrasing your request." else r.text
         if (pendingSources.isNotEmpty()) { m.sources.addAll(pendingSources.distinctBy { it.url }.take(5)); pendingSources.clear() }
         r.title?.let { t -> activeChat?.let { c -> if (c.autoTitle && t.isNotBlank()) { c.title = t; c.autoTitle = false } } }
         if (r.pics.isNotEmpty()) {
@@ -1173,9 +1239,9 @@ class MainActivity : AppCompatActivity() {
         else -> "Controlling the phone…"
     }
 
-    private fun runTools(m: Msg, calls: List<Pair<String, String>>, lead: String, raw: String) {
+    private fun runTools(m: Msg, calls: List<Pair<String, String>>, files: List<FileOp>, lead: String, raw: String) {
         toolRound++
-        val tags = calls.joinToString("\n") { "[[${it.first}: ${it.second}]]" }
+        val tags = (files.map { it.label() } + calls.map { "[[${it.first}: ${it.second}]]" }).joinToString("\n")
         toolTurns.add(JSONObject().put("role", "assistant").put("content", (lead + "\n" + tags).trim()))
         m.text = lead + "\n\n"; m.loading = true
         arm(120000)
@@ -1198,7 +1264,19 @@ class MainActivity : AppCompatActivity() {
             m.status = toolStatus(c) + "  (step $toolRound/${maxRounds()})"; arm(120000); refresh()
             execTool(m, c, raw, srcs) { res -> out.append(res).append("\n\n"); step(i + 1) }
         }
-        step(0)
+        fun fileStep(i: Int) {
+            if (activeMsg !== m || !busy) return
+            if (i >= files.size) { step(0); return }
+            val op = files[i]
+            m.status = "Working on files: ${op.op.lowercase()} ${op.path}  (step $toolRound/${maxRounds()})"; arm(120000); refresh()
+            fileAgent.run(op) { done ->
+                // one long result must not push the others out of the reply to the AI
+                out.append(done.result.take(if (op.op == "READ") 9000 else 2500)).append("\n\n")
+                done.note?.let { m.notes.add(it) }
+                ui.post { fileStep(i + 1) }
+            }
+        }
+        fileStep(0)
     }
 
     private fun execTool(m: Msg, c: Pair<String, String>, raw: String, srcs: MutableList<Src>, cb: (String) -> Unit) {
@@ -1227,6 +1305,7 @@ class MainActivity : AppCompatActivity() {
                     "web", "search", "read", "internet", "browse" -> "internet"
                     "run", "js", "javascript", "code" -> "code"
                     "remember", "recall", "memory" -> "memory"
+                    "file", "files", "fs", "folder", "folders", "project", "projects", "write", "edit" -> "files"
                     "theme", "themes", "colors", "colours" -> "themes"
                     "setting", "settings", "timer", "timers", "alarm", "alarms", "open", "app", "apps", "textsize" -> "app"
                     "screen", "phone" -> "phone"
@@ -1245,7 +1324,7 @@ class MainActivity : AppCompatActivity() {
                 cb(if (hits.isEmpty()) "MEMORY: nothing saved matches \"${c.second}\"." else "MEMORY MATCHES for \"${c.second}\":\n" + hits.joinToString("\n") { "- " + it.text })
             }
             "RUN" -> {
-                val code = Rich.split(raw).lastOrNull { it.kind == Rich.CODE && it.lang.lowercase() in setOf("", "js", "javascript") }?.text
+                val code = Rich.split(FileOps.extract(raw).second).lastOrNull { it.kind == Rich.CODE && it.lang.lowercase() in setOf("", "js", "javascript") }?.text
                 if (code == null) cb("RUN failed: no ```js code block was found in your reply.")
                 else sandbox.run(code) { res ->
                     m.text += "**Output**\n```text\n" + res.take(1500) + "\n```\n\n"
@@ -1916,6 +1995,15 @@ class MainActivity : AppCompatActivity() {
             if (u != null) { contentResolver.openOutputStream(u)?.use { o -> File(p).inputStream().use { it.copyTo(o) } }; n++ }
         }
         toast(if (n == 0) "Nothing to save" else "Saved $n image${if (n > 1) "s" else ""} to Pictures/PerChat")
+    }
+
+    private fun shareFile(f: File) {
+        try {
+            val uri = FileProvider.getUriForFile(this, "$packageName.files", f)
+            val type = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(f.extension.lowercase()) ?: "text/plain"
+            val i = Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_STREAM, uri).setType(type).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            startActivity(Intent.createChooser(i, "Share ${f.name}"))
+        } catch (e: Exception) { toast("Can't share it: ${e.message}") }
     }
 
     private fun shareImages(paths: List<String?>) {

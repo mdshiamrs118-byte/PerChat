@@ -51,6 +51,21 @@ object Pal {
 
     /** The single "custom" theme of older versions becomes a saved theme. */
     private fun migrate(p: SharedPreferences) {
+        // themes saved by the 2.x theme editor, stored as a JSON list
+        p.getString("custom_themes", null)?.let { json ->
+            var selected: String? = null
+            try {
+                val a = org.json.JSONArray(json)
+                for (i in 0 until a.length()) {
+                    val o = a.getJSONObject(i)
+                    fun h(k: String) = ThemeSpec.hex(o.getInt(k))
+                    val d = ThemeSpec.parse("${ThemeSpec.cleanName(o.getString("name"))} | bg=${h("bg")} | surface=${h("surface")} | bubble=${h("bubble")} | text=${h("text")} | accent=${h("accent")}") ?: continue
+                    keep(p, d)
+                    if (p.getString("theme", "") == o.getString("id")) selected = d.id
+                }
+            } catch (_: Exception) {}
+            p.edit().remove("custom_themes").apply { selected?.let { putString("theme", it) } }.apply()
+        }
         if (!p.contains("c_bg")) return
         fun h(k: String) = ThemeSpec.hex(p.getInt(k, 0))
         val d = ThemeSpec.parse("Custom | bg=${h("c_bg")} | surface=${h("c_surface")} | bubble=${h("c_bubble")} | text=${h("c_text")} | accent=${h("c_accent")}")
