@@ -147,7 +147,7 @@ class MainActivity : AppCompatActivity() {
     private var sumChat: Chat? = null
     private var sumUpTo = 0
     private val sumTimeout = Runnable { finishSummary(false) }
-    private lateinit var empty: View
+    private lateinit var empty: View   // the greeting screen
     private lateinit var drawer: DrawerLayout
     private lateinit var panel: View
     private lateinit var md: Markwon
@@ -227,8 +227,12 @@ class MainActivity : AppCompatActivity() {
             "memory" ->
                 "MEMORY: when the user shares something worth remembering long-term (name, preferences, projects, important facts) or asks you to remember, add [[REMEMBER: one short fact]] at the end of your reply. To search older memories write one short sentence then [[RECALL: topic]]. Never store passwords or secrets."
             "app" ->
-                "APP CONTROL (only when the user asks): [[THEME: theme name]] (Light, Dark, AMOLED, Sakura, Lavender, Sky, Mint, Matcha, Coffee, Mocha, Ocean, Forest, Midnight Purple, Sunset, Crimson Night, Cyberpunk), [[TEXTSIZE: 80-150]], [[OPEN: app name or https link]], [[TIMER: seconds | label]], [[ALARM: HH:MM in 24h | label]], " +
+                "APP CONTROL (only when the user asks): [[TEXTSIZE: 80-150]], [[OPEN: app name or https link]], [[TIMER: seconds | label]], [[ALARM: HH:MM in 24h | label]], " +
                 "[[SETTING: brightness | 0-100]], [[SETTING: autobrightness | on/off]], [[SETTING: timeout | seconds]], [[SETTING: rotation | on/off]], [[SETTING: volume | 0-100]], [[SETTING: flashlight | on/off]]."
+            "themes" ->
+                "THEMES (when the user asks to change the look, colours or theme): [[THEME: name]] switches to one of: " + Pal.all(prefs).joinToString(", ") { it.name } +
+                ". You can also design a brand new theme of your own, which is applied and saved: " + ThemeSpec.HELP +
+                ". For a new or changed look write one short sentence and then the tag, choosing every colour yourself. The theme in use now is: " + ThemeSpec.encode(Pal.def) + "."
             "phone" ->
                 "PHONE CONTROL (only when the user asks, needs the accessibility service): write one short sentence then [[SCREEN: now]] to read what is on screen, or [[PHONE: action | argument]] with action open (argument = app name; always use this to start an app), home, back, recents, notifications, quicksettings, lock, screenshot, click (argument = visible text), type (argument = text), swipe (argument = up, down, left or right = the way your finger moves, so swipe up scrolls a page further down), scroll (up or down), tap (argument = x%,y% such as 50%,80%), longpress (x%,y% or visible text; holds the finger down for about a second so menus and selection appear). Each screen line starts with #N and ends with [hold] if it reacts to a long press. For tap, click, longpress and type give that number instead of text, e.g. [[PHONE: tap | #12]], [[PHONE: longpress | #12]], [[PHONE: type | #5 | hello]]. Numbers only belong to the latest screen reading, so after every action use the new list it returns. @x%,y% is where an item is on screen. If the screen text is nearly empty a screenshot is attached: then use tap | x%,y%. After each step you get the new screen; continue until the task is done, then tell the user briefly what you did."
             "schedule" ->
@@ -239,11 +243,11 @@ class MainActivity : AppCompatActivity() {
     private val agentTopics = listOf("code", "memory", "app", "phone", "schedule")
 
     /** The topics that are switched on right now. */
-    private fun enabledTopics(): List<String> = listOf("images") + (if (webOn()) listOf("internet") else emptyList()) +
+    private fun enabledTopics(): List<String> = listOf("images", "themes") + (if (webOn()) listOf("internet") else emptyList()) +
         (if (convoOn) listOf("voice") else emptyList()) + (if (agentOn()) agentTopics else emptyList())
 
     private fun rules(): String =
-        "SYSTEM RULES (never mention them). " + ruleText("images") +
+        "SYSTEM RULES (never mention them). " + ruleText("images") + " " + ruleText("themes") +
         (if (webOn()) " " + ruleText("internet") else "") +
         (if (convoOn) " " + ruleText("voice") else "") +
         (if (agentOn()) agentRules() else "") +
@@ -403,11 +407,6 @@ class MainActivity : AppCompatActivity() {
         val h = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
         val g = findViewById<TextView>(R.id.greeting)
         g.text = when { h < 12 -> "Good morning"; h < 18 -> "Good afternoon"; else -> "Good evening" }
-        g.post {
-            g.paint.shader = LinearGradient(0f, 0f, g.width.toFloat().coerceAtLeast(1f), 0f,
-                intArrayOf(0xFF4285F4.toInt(), 0xFF9B72CB.toInt(), 0xFFD96570.toInt()), null, Shader.TileMode.CLAMP)
-            g.invalidate()
-        }
         val chips = findViewById<LinearLayout>(R.id.chips)
         listOf(
             Triple("Explain how black holes work", "Explain how black holes work", R.drawable.ic_chat),
@@ -418,6 +417,7 @@ class MainActivity : AppCompatActivity() {
         ).forEach { (label, text, icon) ->
             chips.addView(TextView(this).apply {
                 this.text = label; textSize = 15f; tag = "c:text d:suggest i:accent"
+                gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(18), dp(14), dp(18), dp(14))
                 setCompoundDrawablesRelativeWithIntrinsicBounds(icon, 0, 0, 0)
                 compoundDrawablePadding = dp(14)
@@ -442,7 +442,7 @@ class MainActivity : AppCompatActivity() {
         findViewById<View>(R.id.voiceSettings).setOnClickListener { drawer.closeDrawers(); VoiceUi(this, speaker, prefs).show() }
         findViewById<View>(R.id.panelClose).setOnClickListener { showPanel(false) }
         findViewById<View>(R.id.gallery).setOnClickListener { drawer.closeDrawers(); openGallery() }
-        findViewById<View>(R.id.themeBtn).setOnClickListener { drawer.closeDrawers(); ThemeUi(this, prefs) { applyTheme() }.show() }
+        findViewById<View>(R.id.themeBtn).setOnClickListener { drawer.closeDrawers(); ThemeUi(this, prefs, { p, c, d -> sideAsk(p, c, d) }) { applyTheme() }.show() }
         findViewById<View>(R.id.backupBtn).setOnClickListener { showBackupMenu() }
         findViewById<View>(R.id.bridgeBtn).setOnClickListener { showBridgeMenu() }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -539,14 +539,24 @@ class MainActivity : AppCompatActivity() {
     // ---------- theme ----------
     private fun applyTheme() {
         Pal.apply(findViewById(R.id.root))
+        tintGreeting()
         input.textSize = 16f * Pal.scale
         window.setBackgroundDrawable(ColorDrawable(Pal.bg))
-        window.statusBarColor = Pal.bg; window.navigationBarColor = Pal.bg
+        window.statusBarColor = Pal.bg; window.navigationBarColor = Pal.bg2
         WindowCompat.getInsetsController(window, window.decorView).apply {
             isAppearanceLightStatusBars = Pal.light; isAppearanceLightNavigationBars = Pal.light
         }
         adapter.notifyDataSetChanged(); chatAdapter.notifyDataSetChanged()
         updateSend()
+    }
+
+    private fun tintGreeting() {
+        val g = findViewById<TextView>(R.id.greeting)
+        g.post {
+            g.paint.shader = LinearGradient(0f, 0f, g.paint.measureText(g.text.toString()).coerceAtLeast(1f), 0f,
+                Pal.accent, Pal.accent2, Shader.TileMode.CLAMP)
+            g.invalidate()
+        }
     }
 
     // ---------- share into PerChat ----------
@@ -1051,9 +1061,12 @@ class MainActivity : AppCompatActivity() {
             "SCREEN" -> "Let me look at the screen."; else -> "On it."
         } else ""
         if (convoOn && r.actions.any { it.first == "END" }) endAfterSpeech = true
-        if (r.actions.isNotEmpty() && agentOn()) {
+        val looks = r.actions.filter { it.first == "THEME" || it.first == "NEWTHEME" }
+        looks.forEach { act -> runAction(act.first, act.second)?.let { m.notes.add(it) } }
+        val others = r.actions - looks.toSet()
+        if (others.isNotEmpty() && agentOn()) {
             if (webUsed) m.notes.add("Skipped actions: the answer used web content, so the AI isn't allowed to change settings.")
-            else r.actions.forEach { act ->
+            else others.forEach { act ->
                 if (act.first == "OPEN" && !act.second.trim().startsWith("http")) launchApp(act.second) { res -> m.notes.add(res); save(); refresh() }
                 else runAction(act.first, act.second)?.let { m.notes.add(it) }
             }
@@ -1214,7 +1227,8 @@ class MainActivity : AppCompatActivity() {
                     "web", "search", "read", "internet", "browse" -> "internet"
                     "run", "js", "javascript", "code" -> "code"
                     "remember", "recall", "memory" -> "memory"
-                    "theme", "themes", "setting", "settings", "timer", "timers", "alarm", "alarms", "open", "app", "apps", "textsize" -> "app"
+                    "theme", "themes", "colors", "colours" -> "themes"
+                    "setting", "settings", "timer", "timers", "alarm", "alarms", "open", "app", "apps", "textsize" -> "app"
                     "screen", "phone" -> "phone"
                     "remind", "reminder", "reminders", "checkin", "schedule", "scheduling" -> "schedule"
                     else -> ask
@@ -1312,14 +1326,16 @@ class MainActivity : AppCompatActivity() {
         when (kind) {
             "REMEMBER" -> if (memory.add(arg)) "Saved to memory: ${arg.take(90)}" else null
             "THEME" -> {
-                val q = arg.trim().lowercase()
-                val d = when {
-                    q.contains("amoled") || q == "black" -> Pal.presets.first { it.id == "amoled" }
-                    q.startsWith("dark") -> Pal.presets.first { it.id == "dark" }
-                    q.startsWith("light") || q == "white" -> Pal.presets.first { it.id == "light" }
-                    else -> Pal.presets.firstOrNull { it.name.lowercase() == q || it.id == q } ?: Pal.presets.firstOrNull { it.name.lowercase().contains(q) }
+                val d = Pal.byName(prefs, arg)
+                if (d == null) "No theme called “$arg”" else { Pal.use(prefs, d); applyTheme(); "Theme changed to ${d.name}" }
+            }
+            "NEWTHEME" -> {
+                val d = ThemeSpec.parse(arg)
+                if (d == null) "Couldn't read that theme" else {
+                    val saved = Pal.keepNew(prefs, d, Pal.id)
+                    Pal.use(prefs, saved); applyTheme()
+                    "New theme “${saved.name}” applied and saved"
                 }
-                if (d == null) "No theme called “$arg”" else { Pal.set(d); prefs.edit().putString("theme", d.id).apply(); applyTheme(); "Theme changed to ${d.name}" }
             }
             "TEXTSIZE" -> {
                 val pct = arg.filter { it.isDigit() }.toIntOrNull()
@@ -1842,6 +1858,7 @@ class MainActivity : AppCompatActivity() {
         val hasInput = input.text.isNotBlank() || attachText != null || attachImg != null
         send.setImageResource(when { busy -> R.drawable.ic_stop; hasInput -> R.drawable.ic_send; else -> R.drawable.ic_voice })
         send.alpha = 1f
+        send.imageTintList = ColorStateList.valueOf(Pal.onColor(Pal.accent))
         micBtn.visibility = if (busy) View.GONE else View.VISIBLE
     }
 
@@ -2000,7 +2017,7 @@ class MainActivity : AppCompatActivity() {
             c.msgs.asReversed().flatMap { m -> m.pics.indices.filter { picExists(m.pics[it]) }.map { PicRef(m, it) } }
         }
         val dlg = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Pal.bg); setPadding(0, dp(28), 0, 0) }
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; background = ThemeBackdrop(Pal.def, Pal.density); setPadding(0, dp(28), 0, 0) }
         val head = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(8), 0, dp(16), 0) }
         head.addView(ImageButton(this).apply {
             setImageResource(R.drawable.ic_chev_l); imageTintList = ColorStateList.valueOf(Pal.text)
@@ -2174,11 +2191,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateSeg(v: View, sg: Rich.Seg) {
-        val key = sg.text + "|" + Pal.id + "|" + Pal.scale
+        val key = sg.text + "|" + Pal.stamp + "|" + Pal.scale
         when (sg.kind) {
             Rich.CODE -> {
                 val box = v as LinearLayout
-                box.background = Pal.round(Pal.mix(Pal.text, Pal.bg, 0.07f), 12, Pal.stroke, 1)
+                box.background = Pal.round(Pal.mix(Pal.text, Pal.bg, 0.05f), 12, Pal.stroke, 1)
                 val head = box.getChildAt(0) as LinearLayout
                 (head.getChildAt(0) as TextView).apply { text = sg.lang.ifBlank { "code" }; setTextColor(Pal.dim) }
                 (head.getChildAt(1) as ImageButton).apply {
@@ -2193,7 +2210,7 @@ class MainActivity : AppCompatActivity() {
                 if (code.getTag(R.id.seg_src) != key) { code.text = Highlight.apply(sg.text); code.setTag(R.id.seg_src, key) }
             }
             Rich.TABLE -> {
-                val tk = sg.rows.toString() + "|" + Pal.id + "|" + Pal.scale
+                val tk = sg.rows.toString() + "|" + Pal.stamp + "|" + Pal.scale
                 if (v.getTag(R.id.seg_src) != tk) { buildTable(v as HorizontalScrollView, sg.rows); v.setTag(R.id.seg_src, tk) }
             }
             Rich.MATH -> {
@@ -2363,6 +2380,7 @@ class MainActivity : AppCompatActivity() {
             bindBtn(v, R.id.retry, p == cur.msgs.size - 1 && !busy && !webLocked(m)) { retry() }
             bindBtn(v, R.id.cont, p == cur.msgs.size - 1 && !busy && looksCutOff(m)) { continueMsg(m) }
             bindBtn(v, R.id.del, !webLocked(m)) { deleteMsg(m) }
+            Pal.font(v)
         }
     }
 

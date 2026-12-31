@@ -103,7 +103,7 @@ class VoiceOrb(c: Context) : View(c) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND }
     private val arc = RectF()
-    private val cols = intArrayOf(0xFF4285F4.toInt(), 0xFF9B72CB.toInt(), 0xFFD96570.toInt(), 0xFF34A8EB.toInt())
+    private val cols get() = intArrayOf(Pal.accent, Pal.accent2, Pal.mix(Pal.accent, Pal.accent2, 0.5f), Pal.mix(Pal.accent, Pal.text, 0.6f))
 
     override fun onDraw(cv: Canvas) {
         val t = SystemClock.uptimeMillis() / 1000f
@@ -116,6 +116,7 @@ class VoiceOrb(c: Context) : View(c) {
         shown += (target - shown) * 0.22f
         val cx = width / 2f; val cy = height / 2f
         val base = minOf(width, height) * 0.19f
+        val cols = cols
         for (i in cols.indices) {
             val r = base * (1.2f + shown * (0.9f + 0.35f * i)) * (1f + 0.06f * sin(t * (1.6f + i * 0.7f) + i))
             val ox = cos(t * (0.7f + 0.25f * i) + i * 1.7f) * base * (0.10f + 0.55f * shown)
@@ -125,12 +126,12 @@ class VoiceOrb(c: Context) : View(c) {
             cv.drawCircle(cx + ox, cy + oy, r, paint)
         }
         paint.shader = null
-        paint.color = Color.WHITE
+        paint.color = if (Pal.light) Pal.surface else Color.WHITE
         paint.alpha = if (muted) 110 else 238
         cv.drawCircle(cx, cy, base * (0.8f + shown * 0.4f), paint)
         if (state == THINKING) {
             ring.strokeWidth = base * 0.09f
-            ring.color = 0xFF4285F4.toInt()
+            ring.color = Pal.accent
             val rr = base * 1.05f
             arc.set(cx - rr, cy - rr, cx + rr, cy + rr)
             cv.drawArc(arc, (t * 260f) % 360f, 95f, false, ring)
@@ -162,7 +163,7 @@ class ConvoUi(private val a: AppCompatActivity, private val onClose: () -> Unit,
     private val dlg = Dialog(a, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
 
     init {
-        val root = FrameLayout(a).apply { setBackgroundColor(Pal.bg) }
+        val root = FrameLayout(a).apply { background = ThemeBackdrop(Pal.def, Pal.density) }
         root.addView(orb, FrameLayout.LayoutParams(-1, -1))
         orb.setOnClickListener { onTap() }
         status.apply { textSize = 20f; setTextColor(Pal.text); gravity = Gravity.CENTER; typeface = android.graphics.Typeface.DEFAULT_BOLD }

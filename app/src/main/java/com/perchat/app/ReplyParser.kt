@@ -4,12 +4,12 @@ package com.perchat.app
 class Parsed(val text: String, val pics: List<Pic>, val title: String?, val tools: List<Pair<String, String>> = emptyList(), val actions: List<Pair<String, String>> = emptyList())
 
 object ReplyParser {
-    val tagRe = Regex("""\[\[\s*(IMAGE|TITLE|SEARCH|READ|RUN|RECALL|SCREEN|PHONE|REMEMBER|THEME|TEXTSIZE|OPEN|TIMER|ALARM|REMIND|CHECKIN|SETTING|END|RULES)\s*:\s*(.*?)\s*\]\]""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-    val openTagRe = Regex("""\[\[\s*(IMAGE|TITLE|SEARCH|READ|RUN|RECALL|SCREEN|PHONE|REMEMBER|THEME|TEXTSIZE|OPEN|TIMER|ALARM|REMIND|CHECKIN|SETTING|END|RULES)\s*:\s*(.*)$""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    val tagRe = Regex("""\[\[\s*(IMAGE|TITLE|SEARCH|READ|RUN|RECALL|SCREEN|PHONE|REMEMBER|NEWTHEME|THEME|TEXTSIZE|OPEN|TIMER|ALARM|REMIND|CHECKIN|SETTING|END|RULES)\s*:\s*(.*?)\s*\]\]""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    val openTagRe = Regex("""\[\[\s*(IMAGE|TITLE|SEARCH|READ|RUN|RECALL|SCREEN|PHONE|REMEMBER|NEWTHEME|THEME|TEXTSIZE|OPEN|TIMER|ALARM|REMIND|CHECKIN|SETTING|END|RULES)\s*:\s*(.*)$""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
     val sizeRe = Regex("""^\s*(portrait|landscape|square)\s*[|:;,\-–—]\s*(.*)$""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
     val jsonRe = Regex("\"prompt\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"")
     val loopKinds = setOf("SEARCH", "READ", "RUN", "RECALL", "SCREEN", "PHONE", "RULES")
-    val actionKinds = setOf("REMEMBER", "THEME", "TEXTSIZE", "OPEN", "TIMER", "ALARM", "REMIND", "CHECKIN", "SETTING", "END")
+    val actionKinds = setOf("REMEMBER", "NEWTHEME", "THEME", "TEXTSIZE", "OPEN", "TIMER", "ALARM", "REMIND", "CHECKIN", "SETTING", "END")
 
     fun parse(t: String): Parsed {
         val pics = mutableListOf<Pic>()
@@ -20,6 +20,9 @@ object ReplyParser {
             val k = kind.uppercase()
             if (k in loopKinds) {
                 if (tools.size < 4 && body.isNotBlank()) tools.add(k to body.lines().first().trim())
+            } else if (k == "NEWTHEME") {
+                // a theme may be wrapped over several lines, so keep all of it
+                if (actions.size < 10 && body.isNotBlank()) actions.add(k to body.lines().joinToString(" ") { it.trim() })
             } else if (k in actionKinds) {
                 if (actions.size < 10 && body.isNotBlank()) actions.add(k to body.lines().first().trim())
             } else if (kind.equals("TITLE", true)) {
