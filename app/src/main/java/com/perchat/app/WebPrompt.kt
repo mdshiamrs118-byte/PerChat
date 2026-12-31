@@ -82,6 +82,7 @@ object WebPrompt {
         "memory" to "remember things: [[REMEMBER: fact]], [[RECALL: topic]]",
         "files" to "create and edit real files and projects in your own folder: [[RULES: files]] shows how, then [[WRITE: path]] ... [[/WRITE]] and [[FS: list]]",
         "play" to "run and test your own HTML apps yourself: [[PLAY: open | file.html]], then [[PLAY: tap | r1c1]] or [[PLAY: look]] ([[RULES: play]] shows all)",
+        "plan" to "show a checklist for bigger jobs: [[PLAN: step | step | step]], then [[DONE: 1]] as you finish them",
         "themes" to "change how the app looks: [[THEME: name]] or design your own: [[RULES: themes]] then [[NEWTHEME: ...]]",
         "app" to "change the app: [[TEXTSIZE]], [[OPEN]], [[TIMER]], [[ALARM]], [[SETTING]]",
         "phone" to "control the user's phone (open apps, tap, type, swipe, scroll): [[SCREEN: now]] and [[PHONE: action | argument]]",

@@ -174,4 +174,28 @@ class AgentTest {
     @Test fun playRequestsAreTools() {
         assertEquals("PLAY" to "type | #1 | hello", ReplyParser.parse("Ok. [[PLAY: type | #1 | hello]]").tools.single())
     }
+
+    @Test fun aPlanIsReadAndTicked() {
+        val steps = Plan.parse("1. Make folder | - Write page\nTest it")
+        assertEquals(listOf("Make folder", "Write page", "Test it"), steps.map { it.text })
+        Plan.mark(steps, "1, 3")
+        assertEquals(listOf(true, false, true), steps.map { it.done })
+        assertEquals("PLAN", ReplyParser.parse("Ok [[PLAN: a | b | c]]").actions.single().first)
+    }
+
+    @Test fun diffShowsOnlyWhatChanged() {
+        val d = Diff.lines("a\nb\nc\n", "a\nB\nc\nd\n")
+        assertEquals(" a-b+B c+d", d.joinToString("") { "${it.mark}${it.text}" })
+        assertEquals("@", Diff.hunks(d, 0).first().mark.toString())
+    }
+
+    @Test fun oldVersionsCanBeBroughtBack() {
+        val dir = java.nio.file.Files.createTempDirectory("ver").toFile()
+        val ws = Workspace(java.io.File(dir, "w"), java.io.File(dir, "h"))
+        ws.write("a.txt", "one\n"); ws.write("a.txt", "two\n"); ws.write("a.txt", "two\n"); ws.write("a.txt", "three\n")
+        assertEquals(listOf("two\n", "one\n"), ws.versions("a.txt").map { it.text })
+        ws.restore("a.txt", ws.versions("a.txt").last().id)
+        assertEquals("one\n", ws.text("a.txt"))
+        assertEquals("three\n", ws.versions("a.txt").first().text)
+    }
 }

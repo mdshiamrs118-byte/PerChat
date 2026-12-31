@@ -137,6 +137,13 @@ class BubbleSurface(
     }
     private var you = ""
     private var ai = ""
+    // the caption box goes away once nothing new has been said for a while
+    private val hideCaption = object : Runnable {
+        override fun run() {
+            if (bubble.state == VoiceOrb.SPEAKING) { ui.postDelayed(this, 2000); return }
+            capScroll.animate().alpha(0f).setDuration(350).withEndAction { capScroll.visibility = View.GONE }.start()
+        }
+    }
     private val flagsBase = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
 
     private val lpB = WindowManager.LayoutParams(
@@ -252,10 +259,16 @@ class BubbleSurface(
     override fun minimize() {}
 
     override fun setCaption(you: String, ai: String) {
+        val same = you == this.you && ai == this.ai
         this.you = you; this.ai = ai
-        if (!added) return
-        if (you.isBlank() && ai.isBlank()) { capScroll.visibility = View.GONE; return }
+        if (!added || same && capText.text.isNotEmpty()) return
+        ui.removeCallbacks(hideCaption)
+        capScroll.animate().cancel()
+        if (you.isBlank() && ai.isBlank()) { capText.text = ""; capScroll.visibility = View.GONE; return }
+        capScroll.alpha = 1f
         capText.text = captionText(you, ai)
+        // longer text stays a little longer
+        ui.postDelayed(hideCaption, (4000L + (you.length + ai.length) * 20L).coerceAtMost(9000L))
         capScroll.visibility = View.VISIBLE
         capScroll.post { capScroll.smoothScrollTo(0, capText.bottom) }
     }
@@ -283,6 +296,7 @@ class BubbleSurface(
 
     override fun dismiss() {
         ui.removeCallbacks(longRun)
+        ui.removeCallbacks(hideCaption)
         hideTarget()
         card?.let { try { wm.removeView(it) } catch (_: Exception) {} }; card = null
         if (added) {

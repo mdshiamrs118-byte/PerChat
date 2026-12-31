@@ -2,6 +2,8 @@ package com.perchat.app
 
 import android.annotation.SuppressLint
 import android.app.Dialog
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
 import android.os.Handler
 import android.os.SystemClock
@@ -11,12 +13,14 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import org.json.JSONObject
 import org.json.JSONTokener
 import java.io.ByteArrayInputStream
+import java.io.File
 
 /**
  * Runs an HTML app from the workspace full screen, without network. The person can use it, and the AI can too:
@@ -26,12 +30,14 @@ class AppRunner(
     private val a: AppCompatActivity,
     private val ws: Workspace,
     private val ui: Handler,
-    private val onStop: () -> Unit
+    private val onStop: () -> Unit,
+    private val onFix: (path: String, problem: String, errors: String, screen: String, picture: String?) -> Unit
 ) {
     private var dlg: Dialog? = null
     private var web: WebView? = null
     private var status: TextView? = null
     private var stopBtn: TextView? = null
+    private var fixBtn: TextView? = null
     private var onLoaded: (() -> Unit)? = null
     var path = ""
         private set
@@ -50,7 +56,7 @@ class AppRunner(
     @SuppressLint("SetJavaScriptEnabled")
     fun open(p: String, ai: Boolean, loaded: () -> Unit = {}) {
         var file = ws.file(p)
-        if (file.isDirectory) file = java.io.File(file, "index.html")
+        if (file.isDirectory) file = File(file, "index.html")
         if (!file.isFile) throw IllegalArgumentException("\"$p\" does not exist")
         close()
         path = ws.rel(file)
@@ -71,7 +77,9 @@ class AppRunner(
         status = label(if (ai) "The AI is using this app" else "/$path", 12f, if (ai) Pal.accent else Pal.dim).apply { maxLines = 2 }
         titles.addView(status)
         head.addView(titles, LinearLayout.LayoutParams(0, -2, 1f))
-        if (ai) { stopBtn = chip("Stop AI") { onStop(); done() }; head.addView(stopBtn) }
+        stopBtn = if (ai) chip("Stop AI") { onStop(); done() }.also { head.addView(it) } else null
+        fixBtn = chip("Fix this") { askFix() }.apply { setTextColor(Pal.accent); visibility = if (ai) android.view.View.GONE else android.view.View.VISIBLE }
+        head.addView(fixBtn, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) })
         head.addView(chip("Restart") { w.reload() }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) })
         head.addView(chip("Close") { close() }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) })
         root.addView(head)
@@ -95,8 +103,33 @@ class AppRunner(
     fun done() {
         if (dlg == null) return
         stopBtn?.visibility = android.view.View.GONE
+        fixBtn?.visibility = android.view.View.VISIBLE
         status?.text = "Done. Close this to see the reply."
     }
+
+    // ---------- "Fix this": what is wrong goes to the AI with the errors, the screen and a picture ----------
+    private fun askFix() {
+        val e = EditText(a).apply { hint = "What's wrong? (optional)"; setTextColor(Pal.text); setHintTextColor(Pal.dim); minLines = 2 }
+        fun send(picture: Boolean) {
+            val problem = e.text.toString().trim()
+            val shot = if (picture) snapshot() else null
+            js("window.__pc.errors()") { errors -> js("window.__pc.look()") { view -> onFix(path, problem, errors, view.take(2500), shot) } }
+        }
+        Pal.dialog(a).setTitle("Ask the AI to fix it").setView(e)
+            .setPositiveButton("Send") { _, _ -> send(true) }
+            .setNeutralButton("Without picture") { _, _ -> send(false) }
+            .setNegativeButton("Cancel", null).show()
+    }
+
+    private fun snapshot(): String? = try {
+        val w = web!!
+        val k = minOf(1f, 900f / maxOf(w.width, w.height))
+        val bmp = Bitmap.createBitmap((w.width * k).toInt(), (w.height * k).toInt(), Bitmap.Config.RGB_565)
+        Canvas(bmp).apply { scale(k, k); translate(-w.scrollX.toFloat(), -w.scrollY.toFloat()); w.draw(this) }
+        val f = File(a.filesDir, "att_${System.nanoTime()}.jpg")
+        f.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 80, it) }
+        f.path
+    } catch (_: Exception) { null }
 
     // only files from the workspace are served; the page has no network access
     private fun serve(request: WebResourceRequest): WebResourceResponse {

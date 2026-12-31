@@ -4,6 +4,10 @@ import android.app.Dialog
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.BackgroundColorSpan
+import android.text.style.ForegroundColorSpan
 import android.text.InputType
 import android.view.Gravity
 import android.view.KeyEvent
@@ -29,11 +33,15 @@ class WorkspaceUi(
     private val importInto: (dir: String, done: () -> Unit) -> Unit,
     private val saveZip: (path: String, name: String) -> Unit,
     private val shareFile: (File) -> Unit,
-    private val preview: (String) -> Unit
+    private val preview: (String) -> Unit,
+    private val fix: (String) -> Unit
 ) {
     private val ws = agent.ws
     private var dir = ""
     private lateinit var dlg: Dialog
+    private val editors = ArrayList<Dialog>()
+    /** Closes this screen, for when the person is sent back to the chat. */
+    fun closeAll() { editors.forEach { it.dismiss() }; editors.clear(); if (::dlg.isInitialized) dlg.dismiss() }
     private fun dp(v: Int) = Pal.dp(v)
     private fun toast(m: String) = Toast.makeText(a, m, Toast.LENGTH_SHORT).show()
 
@@ -141,8 +149,44 @@ class WorkspaceUi(
     }
 
     private fun report(title: String, text: String) {
-        Pal.dialog(a).setTitle(title).setView(label(text, 13f, Pal.text).apply { setTextIsSelectable(true) })
-            .setPositiveButton("OK", null).show()
+        val d = Pal.dialog(a).setTitle(title).setView(label(text, 13f, Pal.text).apply { setTextIsSelectable(true) })
+            .setPositiveButton("OK", null)
+        if ("problem(s)" in text || "ERROR" in text) d.setNeutralButton("Fix with AI") { _, _ -> fix(text) }
+        d.show()
+    }
+
+    // ---------- version history ----------
+    private fun history(path: String, changed: () -> Unit) {
+        val versions = try { ws.versions(path) } catch (e: Exception) { toast(e.message ?: "No history"); return }
+        if (versions.isEmpty()) { toast("No earlier versions yet"); return }
+        val now = try { ws.text(path) } catch (_: Exception) { "" }
+        val date = SimpleDateFormat("MMM d, HH:mm:ss", Locale.US)
+        showRows(a, "Versions of ${path.substringAfterLast('/')}", versions.take(12).map { v ->
+            val diff = Diff.lines(v.text, now)
+            MenuRow("${date.format(Date(v.time))}   +${diff.count { it.mark == '+' }} −${diff.count { it.mark == '-' }} since", R.drawable.ic_restore) { version(path, v, diff, changed) }
+        })
+    }
+
+    private fun version(path: String, v: Workspace.Version, diff: List<Diff.Line>, changed: () -> Unit) {
+        val d = Dialog(a, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        editors.add(d)
+        val root = page(SimpleDateFormat("MMM d, HH:mm:ss", Locale.US).format(Date(v.time)), "Changes made after this version", { d.dismiss() })
+        root.addView(chipRow(
+            chip("Restore this version", true) { attempt { ws.restore(path, v.id); toast("Restored"); d.dismiss(); changed() } }
+        ))
+        val out = SpannableStringBuilder()
+        Diff.hunks(diff).take(1500).forEach { l ->
+            val from = out.length
+            out.append(if (l.mark == '@') "@ ${l.text}" else "${l.mark} ${l.text.take(400)}").append('\n')
+            val col = when (l.mark) { '+' -> 0xFF30A46C.toInt(); '-' -> 0xFFE5484D.toInt(); '@' -> Pal.dim; else -> Pal.text }
+            out.setSpan(ForegroundColorSpan(col), from, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            if (l.mark == '+' || l.mark == '-') out.setSpan(BackgroundColorSpan(Pal.alpha(col, 0x22)), from, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        val code = TextView(a).apply { text = out; typeface = Typeface.MONOSPACE; textSize = 12f; setTextIsSelectable(true); setPadding(dp(12), dp(4), dp(12), dp(24)) }
+        root.addView(ScrollView(a).apply { addView(HorizontalScrollView(a).apply { addView(code) }) }, LinearLayout.LayoutParams(-1, 0, 1f))
+        d.setContentView(root)
+        d.window?.let { it.statusBarColor = Pal.bg; it.navigationBarColor = Pal.bg2 }
+        d.show()
     }
 
     private fun menu(f: File) {
@@ -157,7 +201,10 @@ class WorkspaceUi(
             }
         )
         if (f.isDirectory) rows.add(0, MenuRow("Save as zip", R.drawable.ic_backup) { saveZip(path, f.name + ".zip") })
-        else rows.add(0, MenuRow("Share", R.drawable.ic_link) { shareFile(f) })
+        else {
+            rows.add(0, MenuRow("Share", R.drawable.ic_link) { shareFile(f) })
+            rows.add(3, MenuRow("Version history", R.drawable.ic_restore) { history(path) { build() } })
+        }
         showRows(a, f.name, rows)
     }
 
@@ -166,6 +213,7 @@ class WorkspaceUi(
         val original = try { ws.text(path) } catch (e: Exception) { toast(e.message ?: "Can't open it"); return }
         if (original.length > 300_000) { toast("Too long for the editor. Share it to another app instead."); return }
         val ed = Dialog(a, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        editors.add(ed)
         var saved = original
         val box = EditText(a).apply {
             setText(original); typeface = Typeface.MONOSPACE; textSize = 13f; setTextColor(Pal.text); setBackgroundColor(Color.TRANSPARENT)
@@ -188,6 +236,7 @@ class WorkspaceUi(
         val chips = mutableListOf<View>(
             chip("Save", true) { save() },
             chip("Check") { if (save()) agent.checkAll(path) { report("Syntax check", it.result) } },
+            chip("History") { if (save()) history(path) { saved = ws.text(path); box.setText(saved) } },
             chip("Go to line") { ask("Go to line", "number") { n -> goTo(box, n.toIntOrNull() ?: 1) } }
         )
         when (SyntaxCheck.language(path)) {

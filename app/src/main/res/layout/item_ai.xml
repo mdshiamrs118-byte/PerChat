@@ -1,6 +1,7 @@
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:paddingStart="12dp" android:paddingEnd="12dp" android:paddingTop="8dp" android:paddingBottom="8dp">
     <ImageView android:tag="d:avatar i:onaccent" android:layout_width="28dp" android:layout_height="28dp" android:padding="6dp" android:src="@drawable/ic_spark" android:importantForAccessibility="no"/>
     <LinearLayout android:tag="d:reply" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:layout_marginStart="10dp" android:orientation="vertical">
+        <LinearLayout android:id="@+id/plan" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="6dp" android:orientation="vertical" android:visibility="gone"/>
         <TextView android:id="@+id/t" android:tag="c:text" android:layout_width="match_parent" android:layout_height="wrap_content" android:textColor="@color/text" android:textSize="16sp" android:lineSpacingMultiplier="1.2" android:textIsSelectable="true"/>
         <LinearLayout android:id="@+id/blocks" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:visibility="gone"/>
         <LinearLayout android:id="@+id/cards" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:visibility="gone"/>

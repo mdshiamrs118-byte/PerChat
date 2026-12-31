@@ -1,8 +1,8 @@
 // Runs before the page's own scripts. Lets the AI (and the user watching) see what the app is doing.
 (function () {
   if (window.__pc) return;
-  var log = [], els = [], grids = [];
-  function note(s) { if (log.length < 12) log.push(String(s).slice(0, 200)); }
+  var log = [], errs = [], els = [], grids = [];
+  function note(s) { s = String(s).slice(0, 200); if (log.length < 12) log.push(s); if (errs.length < 12 && !/^(ALERT|CONFIRM|PROMPT)/.test(s) && errs.indexOf(s) < 0) errs.push(s); }
   window.addEventListener('error', function (e) {
     note(e.message ? 'ERROR: ' + e.message + ' (line ' + e.lineno + ')' : 'ERROR: could not load ' + ((e.target && (e.target.src || e.target.href)) || 'a file'));
   }, true);
@@ -165,5 +165,5 @@
     var g = o.getContext('2d'); g.fillStyle = '#000'; g.fillRect(0, 0, o.width, o.height);
     try { g.drawImage(best, 0, 0, o.width, o.height); return o.toDataURL('image/jpeg', 0.7); } catch (x) { return ''; }
   }
-  window.__pc = { look: look, point: point, type: type, key: key, run: run, picture: picture };
+  window.__pc = { errors: function () { return errs.join('\n'); }, look: look, point: point, type: type, key: key, run: run, picture: picture };
 })();

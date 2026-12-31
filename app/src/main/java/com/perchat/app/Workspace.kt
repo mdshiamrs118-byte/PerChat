@@ -17,7 +17,7 @@ class Workspace(val root: File, private val history: File) {
         const val MAX_FILE = 2_000_000          // bytes the AI or the editor may write into one file
         const val MAX_TOTAL = 300_000_000L
         private const val MAX_IMPORT = 100_000_000L
-        private const val KEEP = 150            // undo steps kept
+        private const val KEEP = 400            // undo steps kept
     }
 
     init { root.mkdirs(); history.mkdirs() }
@@ -212,6 +212,33 @@ class Workspace(val root: File, private val history: File) {
         val msg = if (data.exists()) { parentFor(f); data.copyRecursively(f); "Restored $p" } else "Removed $p (it did not exist before)"
         step.deleteRecursively()
         return msg
+    }
+
+    // ---------- version history ----------
+    class Version(val id: String, val time: Long, val text: String)
+
+    /** Earlier contents of a file, newest first, without the current one or repeats. */
+    fun versions(path: String): List<Version> {
+        val p = notRoot(path)
+        var last = file(p).takeIf { it.isFile && it.length() <= MAX_FILE }?.readText()
+        val out = ArrayList<Version>()
+        for (step in steps().asReversed()) {
+            val note = File(step, "path")
+            val data = File(step, "data")
+            if (note.readText() != p || !data.isFile || data.length() > MAX_FILE) continue
+            val bytes = data.readBytes()
+            if (bytes.take(4000).any { it == 0.toByte() }) continue
+            val t = String(bytes, Charsets.UTF_8)
+            if (t != last) out.add(Version(step.name, note.lastModified(), t))
+            last = t
+        }
+        return out
+    }
+
+    /** Brings an earlier version back. What is there now stays in the history. */
+    fun restore(path: String, id: String) {
+        val v = versions(path).firstOrNull { it.id == id } ?: fail("that version is gone")
+        write(path, v.text)
     }
 
     // ---------- search, zip ----------
