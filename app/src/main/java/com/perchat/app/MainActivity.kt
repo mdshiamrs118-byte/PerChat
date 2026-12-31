@@ -1193,6 +1193,12 @@ class MainActivity : AppCompatActivity() {
         // long files don't fit in one reply (Perchance stops early): ask for the rest instead of starting over
         val broken = r.files.firstOrNull { it.op == "BROKEN" }
         if (broken != null && agentOn() && grew && cutCount < 10) { finishCut(m, broken.path); return }
+        val planActs = r.actions.filter { it.first == "PLAN" || it.first == "DONE" }
+        var planNew = false
+        planActs.forEach { (kind, body) ->
+            if (kind == "PLAN") Plan.parse(body).let { steps -> if (steps.isNotEmpty()) { m.plan.clear(); m.plan.addAll(steps); planNew = true } }
+            else Plan.mark(m.plan, body)
+        }
         val tools = r.tools.filter { (it.first in setOf("SEARCH", "READ") && webOn()) || (it.first in setOf("RUN", "RECALL", "SCREEN", "PHONE", "PLAY") && agentOn()) || it.first == "RULES" }
         val files = if (agentOn()) r.files else emptyList()
         val wanted = tools.isNotEmpty() || files.isNotEmpty()
@@ -1223,12 +1229,6 @@ class MainActivity : AppCompatActivity() {
             "SCREEN" -> "Let me look at the screen."; else -> "On it."
         } else ""
         if (convoOn && r.actions.any { it.first == "END" }) endAfterSpeech = true
-        val planActs = r.actions.filter { it.first == "PLAN" || it.first == "DONE" }
-        var planNew = false
-        planActs.forEach { (kind, body) ->
-            if (kind == "PLAN") Plan.parse(body).let { steps -> if (steps.isNotEmpty()) { m.plan.clear(); m.plan.addAll(steps); planNew = true } }
-            else Plan.mark(m.plan, body)
-        }
         val looks = r.actions.filter { it.first == "THEME" || it.first == "NEWTHEME" }
         looks.forEach { act -> runAction(act.first, act.second)?.let { m.notes.add(it) } }
         val others = r.actions - looks.toSet() - planActs.toSet()
