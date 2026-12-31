@@ -356,7 +356,7 @@ class ThemeUi(private val a: AppCompatActivity, private val prefs: SharedPrefere
             setTextColor(Pal.text); setHintTextColor(Pal.dim); hint = "Describe the mood, colors, or inspiration"; minLines = 3
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
         }
-        Pal.dialog(a).setTitle("Design with AI").setMessage("Describe the look you want. The AI will return a palette you can preview and save.")
+        AlertDialog.Builder(a).setTitle("Design with AI").setMessage("Describe the look you want. The AI will return a palette you can preview and save.")
             .setView(prompt).setNegativeButton("Cancel", null).setPositiveButton("Create", null).show().also { dialog ->
                 dialog.getButton(android.app.Dialog.BUTTON_POSITIVE).setOnClickListener {
                     val idea = prompt.text.toString().trim()
