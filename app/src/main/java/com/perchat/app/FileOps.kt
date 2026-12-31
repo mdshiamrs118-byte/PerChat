@@ -52,7 +52,12 @@ object FileOps {
         }
         // a block that was never closed: nothing is written, and the AI is told
         openRe.find(rest)?.let { m ->
-            ops.add(FileOp("BROKEN", listOf(m.groupValues[2].trim().trim(']')), at = m.range.first))
+            val kind = m.groupValues[1].uppercase()
+            val path = m.groupValues[2].trim().trim(']')
+            val body = rest.substring(m.range.last + 1).trim()
+            // only the closing tag is missing, the code block itself is complete: keep it
+            val whole = kind != "EDIT" && body.startsWith("```") && body.length > 6 && body.endsWith("\n```")
+            ops.add(if (whole) FileOp(kind, listOf(path), unfence(body), at = m.range.first) else FileOp("BROKEN", listOf(path), at = m.range.first))
             take(m.range.first until rest.length)
         }
         oneRe.findAll(rest.toString()).toList().forEach { m ->
@@ -68,6 +73,39 @@ object FileOps {
         }
         text.append(reply.substring(minOf(from, reply.length)))
         return ops.sortedBy { it.at }.take(MAX_OPS) to text.toString()
+    }
+
+    /** For a reply cut off inside a block: the part to keep, ending on a whole line. */
+    fun keepLines(partial: String): String {
+        val open = openRe.findAll(partial).lastOrNull() ?: return partial
+        val nl = partial.lastIndexOf('\n')
+        return if (nl > open.range.last) partial.substring(0, nl + 1) else partial.trimEnd() + "\n"
+    }
+
+    private val fenceRe = Regex("""^```[\w+#.-]*$""")
+    private val chatterRe = Regex("""^(sure|here|okay|ok|certainly|continuing|continuation|of course|my apologies|apologies|sorry)\b.*[:.!…]$""", RegexOption.IGNORE_CASE)
+
+    /** Joins a cut-off reply ([partial], from [keepLines]) with what the AI sent to finish it. */
+    fun stitch(partial: String, more: String): String {
+        val open = openRe.findAll(partial).lastOrNull() ?: return partial + more
+        var lines = more.replace("\r\n", "\n").split("\n")
+        // it started the same block again from the top: the new one replaces the cut one
+        val joined = lines.joinToString("\n")
+        openRe.find(joined)?.let { again ->
+            if (again.groupValues[2].trim().trim(']') == open.groupValues[2].trim().trim(']'))
+                return partial.substring(0, open.range.first) + joined.substring(again.range.first)
+        }
+        // small talk and a fresh code fence in front of the rest
+        lines = lines.dropWhile { it.isBlank() || chatterRe.matches(it.trim()) }
+        val first = lines.firstOrNull()?.trim() ?: ""
+        if (fenceRe.matches(first) && (first.length > 3 || lines.drop(1).firstOrNull { it.isNotBlank() }?.trimStart()?.startsWith("[[") == false)) lines = lines.drop(1)
+        // lines it repeated from the end of the first part
+        val have = partial.removeSuffix("\n").split("\n")
+        for (k in minOf(60, have.size, lines.size) downTo 1) {
+            val tail = have.takeLast(k)
+            if (tail.sumOf { it.trim().length } >= 8 && (0 until k).all { tail[it].trimEnd() == lines[it].trimEnd() }) { lines = lines.drop(k); break }
+        }
+        return partial + lines.joinToString("\n")
     }
 
     /** The file a half-streamed reply is writing right now, or null. */

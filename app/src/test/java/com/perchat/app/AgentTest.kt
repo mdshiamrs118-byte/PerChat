@@ -126,4 +126,37 @@ class AgentTest {
             assertNull("${f.name}:${i?.line} ${i?.msg}", i)
         }
     }
+
+    @Test fun aCutOffFileIsFinishedNotRestarted() {
+        val head = FileOps.keepLines("Here you go.\n[[WRITE: g.js]]\n```js\nconst first = 1;\nconst second = 2;\nconst thi")
+        assertTrue(head.endsWith("const second = 2;\n"))
+        val rest = "Sure, here is the rest:\n```js\nconst second = 2;\nconst third = 3;\n```\n[[/WRITE]]"
+        val ops = FileOps.extract(FileOps.stitch(head, rest)).first
+        assertEquals("WRITE", ops.single().op)
+        assertEquals("const first = 1;\nconst second = 2;\nconst third = 3;\n", ops.single().content)
+    }
+
+    @Test fun aRestartedBlockReplacesTheCutOne() {
+        val head = "[[WRITE: a.txt]]\nold start\n"
+        val ops = FileOps.extract(FileOps.stitch(head, "[[WRITE: a.txt]]\nnew whole file\n[[/WRITE]]")).first
+        assertEquals("new whole file\n", ops.single().content)
+    }
+
+    @Test fun aMissingClosingTagAfterACompleteCodeBlockIsAccepted() {
+        assertEquals("WRITE", FileOps.extract("[[WRITE: a.js]]\n```js\nlet a = 1;\n```").first.single().op)
+        assertEquals("BROKEN", FileOps.extract("[[WRITE: a.js]]\n```js\nlet a = 1;").first.single().op)
+    }
+
+    @Test fun aFileIsNotRewrittenForever() {
+        val dir = java.nio.file.Files.createTempDirectory("loop").toFile()
+        val agent = FileAgent(Workspace(java.io.File(dir, "w"), java.io.File(dir, "h")), { p, _, done -> done(Report("javascript", "test", emptyList())) }, { _, done -> done("") })
+        fun write(c: String): String { var out = ""; agent.run(FileOp("WRITE", listOf("a.js"), c)) { out = it.result }; return out }
+        assertTrue(write("1\n").startsWith("Created"))
+        assertTrue(write("2\n").startsWith("Saved"))
+        assertTrue(write("3\n").startsWith("NOT WRITTEN"))
+        assertTrue(write("2\n").startsWith("NOTHING CHANGED"))
+        assertEquals(2, agent.refusals)
+        agent.newRequest()
+        assertTrue(write("3\n").startsWith("Saved"))
+    }
 }

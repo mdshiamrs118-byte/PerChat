@@ -206,6 +206,9 @@ class MainActivity : AppCompatActivity() {
     private val checker by lazy { GrammarChecker(this, ui) }
     private val fileAgent by lazy { FileAgent(workspace, { p, t, done -> checker.check(p, t, done) }, { code, done -> sandbox.run(code) { done(it) } }) }
     private var importDir = ""
+    private var cutHead: String? = null   // a reply that stopped inside a file block and is being finished
+    private var cutCount = 0
+    private var roundBase = ""            // what the chat already showed when this AI step began
     private var importDone: (() -> Unit)? = null
     private var zipPath = ""
     private val importIn = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris -> if (uris.isNotEmpty()) importFiles(uris) }
@@ -278,6 +281,7 @@ class MainActivity : AppCompatActivity() {
                 "[[APPEND: path]] ... [[/APPEND]] adds to the end (use it to send a long file in parts). Change part of a file with:\n[[EDIT: path]]\n[[FIND]]\n```\nexact old lines\n```\n[[REPLACE]]\n```\nnew lines\n```\n[[/EDIT]]\n" +
                 "Other actions: [[FS: list | folder]], [[FS: read | path]] or [[FS: read | path | 20-80]], [[FS: search | text]], [[FS: mkdir | folder]], [[FS: move | from | to]], [[FS: copy | from | to]], [[FS: delete | path]], [[FS: undo | path]], [[FS: check | path or folder]], [[FS: run | file.js]]. " +
                 "You can use several in one reply and you get the results back. Every write and edit is syntax-checked automatically: fix reported problems before saying you are done. " +
+                "After a file is saved, never send the whole file again: fix it with EDIT. If your reply gets cut off the app asks you for the rest, so never start over. " +
                 "Read a file before editing it, never claim something was saved unless the result says so, and finish with a short summary of what you made (the user sees the files under Tools > AI files). " +
                 workspace.list("", 40)
             "themes" ->
@@ -1109,16 +1113,31 @@ class MainActivity : AppCompatActivity() {
         if (!mine(id)) return
         val m = activeMsg!!
         if (m.genning) return
+        val head = cutHead
+        var grew = true
+        if (head != null) {
+            cutHead = null
+            repeat(2) { toolTurns.removeAt(toolTurns.size - 1) }
+            val whole = FileOps.stitch(head, m.text.substring(minOf(head.length, m.text.length)))
+            grew = whole.length > head.length
+            m.text = whole
+        }
         val r = parseReply(m.text)
+        // long files don't fit in one reply (Perchance stops early): ask for the rest instead of starting over
+        val broken = r.files.firstOrNull { it.op == "BROKEN" }
+        if (broken != null && agentOn() && grew && cutCount < 10) { finishCut(m, broken.path); return }
         val tools = r.tools.filter { (it.first in setOf("SEARCH", "READ") && webOn()) || (it.first in setOf("RUN", "RECALL", "SCREEN", "PHONE") && agentOn()) || it.first == "RULES" }
         val files = if (agentOn()) r.files else emptyList()
         val wanted = tools.isNotEmpty() || files.isNotEmpty()
-        val usingTools = wanted && toolRound < maxRounds()
-        if (files.isNotEmpty() && !usingTools) m.notes.add("Step limit reached: ${files.size} file action(s) were not done. Say “continue”, or raise Tools > Max AI steps.")
+        val stuck = files.isNotEmpty() && fileAgent.refusals >= 2
+        val usingTools = wanted && !stuck && toolRound < maxRounds()
+        if (stuck) m.notes.add("Stopped: the AI kept sending the same file again. What it saved is under AI files.")
+        if (files.isNotEmpty() && !usingTools && !stuck) m.notes.add("Step limit reached: ${files.size} file action(s) were not done. Say “continue”, or raise Tools > Max AI steps.")
         if (r.files.isNotEmpty() && !agentOn()) m.notes.add("File actions were skipped because Agent tools are off.")
         val isRun = tools.any { it.first == "RUN" } || files.isNotEmpty()
         val lead = when {
             !usingTools -> ""
+            files.isNotEmpty() && tools.isEmpty() && roundBase.isNotBlank() -> roundBase.trim()   // no new chatter for every fix
             isRun -> r.text.trim()
             else -> r.text.trim().let { if (it.length in 1..200) it else "" }
         }
@@ -1144,7 +1163,8 @@ class MainActivity : AppCompatActivity() {
         }
         if (usingTools) {
             r.title?.let { t -> activeChat?.let { c -> if (c.autoTitle && t.isNotBlank()) { c.title = t; c.autoTitle = false } } }
-            runTools(m, tools, files, lead.ifBlank { spokenLead }, m.text); return
+            val said = r.text.trim().removePrefix(roundBase.trim()).trim()
+            runTools(m, tools, files, lead.ifBlank { spokenLead }, said, m.text); return
         }
         m.text = if (r.text.isBlank() && (r.tools.isNotEmpty() || r.files.isNotEmpty()) && r.pics.isEmpty()) "I couldn't finish that. Try rephrasing your request." else r.text
         if (pendingSources.isNotEmpty()) { m.sources.addAll(pendingSources.distinctBy { it.url }.take(5)); pendingSources.clear() }
@@ -1161,6 +1181,14 @@ class MainActivity : AppCompatActivity() {
         finishReq()
     }
 
+    // the rest of a cut-off file never came: don't leave raw code in the chat
+    private fun dropCut(m: Msg) {
+        if (cutHead == null) return
+        cutHead = null
+        m.text = FileOps.extract(m.text).second.trim()
+        m.notes.add("A file was only partly written by the AI, so it was not saved.")
+    }
+
     private fun onErr(id: String, msg: String) {
         if (side.containsKey(id)) { sideEnd(id, false); return }
         if (id == sumId) { finishSummary(false); return }
@@ -1172,6 +1200,7 @@ class MainActivity : AppCompatActivity() {
             nextPic(m); return
         }
         if (streamMsg === m) { speaker.close(); streamMsg = null }
+        dropCut(m)
         m.apply { loading = false; text = (if (text.isBlank()) "" else text + "\n\n") + "⚠️ " + msg.take(300) }
         finishReq()
     }
@@ -1239,11 +1268,28 @@ class MainActivity : AppCompatActivity() {
         else -> "Controlling the phone…"
     }
 
-    private fun runTools(m: Msg, calls: List<Pair<String, String>>, files: List<FileOp>, lead: String, raw: String) {
+    private fun finishCut(m: Msg, path: String) {
+        cutCount++
+        val head = FileOps.keepLines(m.text)
+        val last = head.trimEnd().lines().takeLast(3).joinToString("\n")
+        toolTurns.add(JSONObject().put("role", "assistant").put("content", "[[WRITE: $path]] (reply cut off)\n…" + head.takeLast(1500)))
+        toolTurns.add(JSONObject().put("role", "user").put("content",
+            "Your reply was cut off while writing $path. That is normal for long files, so do not apologise and do not start again. " +
+            "Send ONLY the rest of the file, beginning with the line that comes right after these lines:\n$last\n" +
+            "No introduction and no repeated lines. When the file is complete, close the block with its closing tag."))
+        m.text = head; cutHead = head
+        m.loading = true   // keeps the half-written reply out of the history sent above
+        go(m, null, tool = true)
+        m.status = "Writing $path, part ${cutCount + 1}…"
+        refresh()
+    }
+
+    private fun runTools(m: Msg, calls: List<Pair<String, String>>, files: List<FileOp>, lead: String, said: String, raw: String) {
         toolRound++
         val tags = (files.map { it.label() } + calls.map { "[[${it.first}: ${it.second}]]" }).joinToString("\n")
-        toolTurns.add(JSONObject().put("role", "assistant").put("content", (lead + "\n" + tags).trim()))
+        toolTurns.add(JSONObject().put("role", "assistant").put("content", (said.ifBlank { if (files.isEmpty()) lead else "" } + "\n" + tags).trim()))
         m.text = lead + "\n\n"; m.loading = true
+        roundBase = m.text; cutCount = 0
         arm(120000)
         val out = StringBuilder()
         val srcs = mutableListOf<Src>()
@@ -1701,7 +1747,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun go(ai: Msg, um: Msg?, cont: Boolean = false, tool: Boolean = false) {
-        if (!tool) { toolTurns.clear(); pendingSources.clear(); toolRound = 0; webUsed = false; phoneApproved = false; toolImg = null }
+        if (!tool) { toolTurns.clear(); pendingSources.clear(); toolRound = 0; webUsed = false; phoneApproved = false; toolImg = null; cutHead = null; cutCount = 0; roundBase = ""; fileAgent.newRequest() }
         busy = true; activeMsg = ai; activeChat = cur; activeReq = ++reqCounter
         val continuing = tool && streamMsg === ai   // the previous step is still being spoken: keep that speech going
         if (continuing) streamPos = shown(ai.text).length
@@ -1755,6 +1801,7 @@ class MainActivity : AppCompatActivity() {
     private fun stop() {
         cancels.values.toList().forEach { it() }; cancels.clear()
         stopSpeaking()
+        activeMsg?.let { dropCut(it) }
         activeMsg?.apply { loading = false; genning = false; if (text.isBlank() && pics.isEmpty()) text = "Stopped." }
         activeReq = -1; finishReq()
     }
