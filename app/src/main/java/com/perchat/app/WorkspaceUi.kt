@@ -1,6 +1,5 @@
 package com.perchat.app
 
-import android.annotation.SuppressLint
 import android.app.Dialog
 import android.content.res.ColorStateList
 import android.graphics.Color
@@ -10,11 +9,6 @@ import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
-import android.webkit.MimeTypeMap
-import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.ImageButton
@@ -23,7 +17,6 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
-import java.io.ByteArrayInputStream
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -35,7 +28,8 @@ class WorkspaceUi(
     private val agent: FileAgent,
     private val importInto: (dir: String, done: () -> Unit) -> Unit,
     private val saveZip: (path: String, name: String) -> Unit,
-    private val shareFile: (File) -> Unit
+    private val shareFile: (File) -> Unit,
+    private val preview: (String) -> Unit
 ) {
     private val ws = agent.ws
     private var dir = ""
@@ -215,34 +209,5 @@ class WorkspaceUi(
         var pos = 0
         repeat((line - 1).coerceAtLeast(0)) { val n = t.indexOf('\n', pos); if (n >= 0) pos = n + 1 }
         box.requestFocus(); box.setSelection(pos)
-    }
-
-    // ---------- HTML preview ----------
-    @SuppressLint("SetJavaScriptEnabled")
-    private fun preview(path: String) {
-        val pv = Dialog(a, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
-        val w = WebView(a)
-        w.settings.apply { javaScriptEnabled = true; domStorageEnabled = true; allowFileAccess = false; allowContentAccess = false }
-        w.webViewClient = object : WebViewClient() {
-            // only files from the workspace are served; the page has no network access
-            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse {
-                val data = if (request.url.host == "workspace.local") try {
-                    ws.file(request.url.path ?: "").takeIf { it.isFile }?.readBytes()
-                } catch (_: Exception) { null } else null
-                val ext = (request.url.path ?: "").substringAfterLast('.', "").lowercase()
-                val type = when (ext) { "js", "mjs" -> "text/javascript"; "json" -> "application/json"; "svg" -> "image/svg+xml"; else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "text/html" }
-                val res = WebResourceResponse(type, "utf-8", ByteArrayInputStream(data ?: ByteArray(0)))
-                res.responseHeaders = mapOf("Content-Security-Policy" to "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:")
-                if (data == null) res.setStatusCodeAndReasonPhrase(404, "Not found")
-                return res
-            }
-            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = request.url.host != "workspace.local"
-        }
-        val root = page("Preview", path, { pv.dismiss() })
-        root.addView(w, LinearLayout.LayoutParams(-1, 0, 1f))
-        pv.setContentView(root)
-        pv.setOnDismissListener { w.destroy() }
-        pv.show()
-        w.loadUrl("https://workspace.local/" + path.split('/').joinToString("/") { android.net.Uri.encode(it) })
     }
 }

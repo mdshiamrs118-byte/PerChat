@@ -81,6 +81,7 @@ object WebPrompt {
         "code" to "run JavaScript: [[RUN: js]]",
         "memory" to "remember things: [[REMEMBER: fact]], [[RECALL: topic]]",
         "files" to "create and edit real files and projects in your own folder: [[RULES: files]] shows how, then [[WRITE: path]] ... [[/WRITE]] and [[FS: list]]",
+        "play" to "run and test your own HTML apps yourself: [[PLAY: open | file.html]], then [[PLAY: tap | r1c1]] or [[PLAY: look]] ([[RULES: play]] shows all)",
         "themes" to "change how the app looks: [[THEME: name]] or design your own: [[RULES: themes]] then [[NEWTHEME: ...]]",
         "app" to "change the app: [[TEXTSIZE]], [[OPEN]], [[TIMER]], [[ALARM]], [[SETTING]]",
         "phone" to "control the user's phone (open apps, tap, type, swipe, scroll): [[SCREEN: now]] and [[PHONE: action | argument]]",
@@ -88,6 +89,7 @@ object WebPrompt {
     )
 
     private val examples = linkedMapOf(
+        "play" to "user: \"play your game\" -> you write: Opening it. [[PLAY: open | game.html]]",
         "phone" to "user: \"open YouTube\" -> you write: Opening YouTube. [[PHONE: open | YouTube]]",
         "internet" to "user: \"news today\" -> you write: Let me look that up. [[SEARCH: news today]]",
         "images" to "user: \"draw a cat\" -> you write: Here you go. [[IMAGE: square | a cat, detailed, soft light --no text]]"

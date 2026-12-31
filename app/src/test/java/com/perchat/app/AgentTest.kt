@@ -159,4 +159,19 @@ class AgentTest {
         agent.newRequest()
         assertTrue(write("3\n").startsWith("Saved"))
     }
+
+    @Test fun aFileCanBeWatchedWhileItIsWritten() {
+        val c = FileOps.live("Sure.\n[[WRITE: g.html]]\n```html\n<h1>Hi</h1>\n<p>half") { null }.single()
+        assertEquals("g.html", c.path)
+        assertEquals("<h1>Hi</h1>\n<p>half", c.body)
+        assertTrue(c.live)
+        val e = FileOps.live("[[EDIT: a.js]]\n[[FIND]]\n```\nlet b = 2;\n```\n[[REPLACE]]\n```\nlet b = 3") { "let a = 1;\nlet b = 2;\n" }.single().edits.single()
+        assertEquals(2, e.line)
+        assertEquals("let b = 3", e.new)
+        assertTrue(FileOps.live("I will use [[WRITE") { null }.isEmpty())
+    }
+
+    @Test fun playRequestsAreTools() {
+        assertEquals("PLAY" to "type | #1 | hello", ReplyParser.parse("Ok. [[PLAY: type | #1 | hello]]").tools.single())
+    }
 }

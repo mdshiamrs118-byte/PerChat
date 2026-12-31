@@ -6,6 +6,13 @@ class FileOp(val op: String, val args: List<String>, val content: String = "", v
     fun label() = if (op in FileOps.blocks) "[[$op: $path]] (${content.count { it == '\n' }} lines)" else "[[FS: " + (listOf(op.lowercase()) + args).joinToString(" | ") + "]]"
 }
 
+class Edit(val line: Int, val old: String, val new: String)
+
+/** What the chat shows about one file being written or edited. */
+class FileCard(val kind: String, val path: String, val body: String, val edits: List<Edit> = emptyList(), var status: String = "", val live: Boolean = false) {
+    fun lines() = if (body.isEmpty()) 0 else body.removeSuffix("\n").count { it == '\n' } + 1
+}
+
 /**
  * Reads the file tags out of a reply:
  * `[[FS: op | arg | arg]]`, `[[WRITE: path]] … [[/WRITE]]`, `[[APPEND: path]] … [[/APPEND]]`,
@@ -73,6 +80,49 @@ object FileOps {
         }
         text.append(reply.substring(minOf(from, reply.length)))
         return ops.sortedBy { it.at }.take(MAX_OPS) to text.toString()
+    }
+
+    /** The 1-based line where [find] starts in [text], or 0. */
+    fun lineOf(text: String, find: String): Int {
+        var at = if (find.isBlank()) -1 else text.indexOf(find)
+        if (at < 0 && find.isNotBlank()) at = text.indexOf(find.lineSequence().first { it.isNotBlank() })
+        return if (at < 0) 0 else text.substring(0, at).count { it == '\n' } + 1
+    }
+
+    // a block's text while it is still arriving
+    private fun partialBody(raw: String): String {
+        var t = raw.replace("\r\n", "\n").trimStart('\n', ' ')
+        if (t.startsWith("```") || t.startsWith("Copy code")) t = t.substringAfter('\n', "")
+        if (t.startsWith("```")) t = t.substringAfter('\n', "")
+        val end = t.trimEnd()
+        return if (end.endsWith("\n```")) end.dropLast(3) else t
+    }
+
+    /** The file blocks of a reply that is still streaming; the last one may be unfinished. [read] gives a file's current text. */
+    fun live(reply: String, read: (String) -> String?): List<FileCard> {
+        fun card(kind: String, path: String, raw: String, open: Boolean): FileCard {
+            if (kind != "EDIT") return FileCard(kind, path, if (open) partialBody(raw) else unfence(raw), live = true)
+            val old = read(path) ?: ""
+            fun clean(s: String) = if (open) partialBody(s.substringBefore("[[")) else unfence(s)
+            var edits = findRe.findAll(raw).map { val f = clean(it.groupValues[1]); Edit(lineOf(old, f), f, clean(it.groupValues[2])) }.toList()
+            // still typing the FIND part
+            if (edits.isEmpty()) {
+                val f = clean(raw.substringAfter("[[FIND]]", ""))
+                if (f.isNotBlank()) edits = listOf(Edit(lineOf(old, f), f, ""))
+            }
+            return FileCard(kind, path, "", edits, live = true)
+        }
+        val out = ArrayList<FileCard>()
+        val rest = StringBuilder(reply)
+        blockRe.findAll(reply).forEach { m ->
+            out.add(card(m.groupValues[1].uppercase(), m.groupValues[2], m.groupValues[3], false))
+            for (i in m.range) rest.setCharAt(i, ' ')
+        }
+        openRe.find(rest)?.let { m ->
+            val path = m.groupValues[2].trim().trim(']')
+            if (path.isNotEmpty() && m.value.endsWith("]]")) out.add(card(m.groupValues[1].uppercase(), path, rest.substring(m.range.last + 1), true))
+        }
+        return out
     }
 
     /** For a reply cut off inside a block: the part to keep, ending on a whole line. */
