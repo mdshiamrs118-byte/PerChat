@@ -1184,15 +1184,16 @@ class MainActivity : AppCompatActivity() {
         var grew = true
         if (head != null) {
             cutHead = null
-            repeat(2) { toolTurns.removeAt(toolTurns.size - 1) }
             val whole = FileOps.stitch(head, m.text.substring(minOf(head.length, m.text.length)))
-            grew = whole.length > head.length
+            grew = whole.length >= head.length + 40   // a resume that adds next to nothing is not repeated
             m.text = whole
         }
         val r = parseReply(m.text)
         // long files don't fit in one reply (Perchance stops early): ask for the rest instead of starting over
         val broken = r.files.firstOrNull { it.op == "BROKEN" }
-        if (broken != null && agentOn() && grew && cutCount < 10) { finishCut(m, broken.path); return }
+        if (broken != null && agentOn() && grew && cutCount < 10) { resume(m, "Writing ${broken.path}"); return }
+        // the same for a long piece of code written straight into the chat
+        if (broken == null && r.files.isEmpty() && r.tools.isEmpty() && m.text.length > 600 && FileOps.openFence(m.text) && grew && cutCount < 10) { resume(m, "Writing the code"); return }
         val planActs = r.actions.filter { it.first == "PLAN" || it.first == "DONE" }
         var planNew = false
         planActs.forEach { (kind, body) ->
@@ -1268,7 +1269,9 @@ class MainActivity : AppCompatActivity() {
     private fun dropCut(m: Msg) {
         if (cutHead == null) return
         cutHead = null
-        m.text = FileOps.extract(m.text).second.trim()
+        val (ops, rest) = FileOps.extract(m.text)
+        if (ops.none { it.op == "BROKEN" }) return
+        m.text = rest.trim()
         m.notes.add("A file was only partly written by the AI, so it was not saved.")
     }
 
@@ -1353,19 +1356,18 @@ class MainActivity : AppCompatActivity() {
         else -> "Controlling the phone…"
     }
 
-    private fun finishCut(m: Msg, path: String) {
+    /** A reply stopped early: does what the → button does, by itself. */
+    private fun resume(m: Msg, what: String) {
         cutCount++
         val head = FileOps.keepLines(m.text)
-        val last = head.trimEnd().lines().takeLast(3).joinToString("\n")
-        toolTurns.add(JSONObject().put("role", "assistant").put("content", "[[WRITE: $path]] (reply cut off)\n…" + head.takeLast(1500)))
-        toolTurns.add(JSONObject().put("role", "user").put("content",
-            "Your reply was cut off while writing $path. That is normal for long files, so do not apologise and do not start again. " +
-            "Send ONLY the rest of the file, beginning with the line that comes right after these lines:\n$last\n" +
-            "No introduction and no repeated lines. When the file is complete, close the block with its closing tag."))
-        m.text = head; cutHead = head
-        m.loading = true   // keeps the half-written reply out of the history sent above
-        go(m, null, tool = true)
-        m.status = "Writing $path, part ${cutCount + 1}…"
+        // the half reply goes in as the AI's last message, followed by the usual "continue" request
+        toolTurns.add(JSONObject().put("role", "assistant").put("content", head.takeLast(12000)))
+        m.text = head
+        m.loading = true
+        go(m, null, cont = true, tool = true)
+        toolTurns.removeAt(toolTurns.size - 1)
+        cutHead = head
+        m.status = "$what, part ${cutCount + 1}…"
         refresh()
     }
 
@@ -1833,7 +1835,11 @@ class MainActivity : AppCompatActivity() {
     private fun continueMsg(m: Msg) {
         if (busyToast()) return
         follow = true
+        val head = FileOps.keepLines(m.text)
+        val inCode = FileOps.openFence(head)
+        m.text = head
         go(m, null, true)
+        if (inCode) cutHead = head   // join the code cleanly when it arrives
         m.loading = true
         refresh()
     }

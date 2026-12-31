@@ -198,4 +198,14 @@ class AgentTest {
         assertEquals("one\n", ws.text("a.txt"))
         assertEquals("three\n", ws.versions("a.txt").first().text)
     }
+
+    @Test fun codeInTheChatIsJoinedInsideItsBlock() {
+        val head = FileOps.keepLines("Here:\n```html\n<div>one</div>\n<div>two</div>\n<di")
+        assertEquals("Here:\n```html\n<div>one</div>\n<div>two</div>\n", head)
+        val whole = FileOps.stitch(head, "```html\n<div>two</div>\n<div>three</div>\n```\nDone.")
+        assertEquals("Here:\n```html\n<div>one</div>\n<div>two</div>\n<div>three</div>\n```\nDone.", whole)
+        // a bare fence is the end of the code, not a new block
+        assertEquals("```js\nlet a = 1;\n```", FileOps.stitch("```js\nlet a = 1;\n", "```"))
+        assertEquals("Plain text that sto" + "pped.", FileOps.stitch("Plain text that sto", "pped."))
+    }
 }

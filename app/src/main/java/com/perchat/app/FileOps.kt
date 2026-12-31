@@ -125,11 +125,22 @@ object FileOps {
         return out
     }
 
-    /** For a reply cut off inside a block: the part to keep, ending on a whole line. */
+    /** True when a reply stops inside a code block. */
+    fun openFence(text: String) = Regex("```").findAll(text).count() % 2 == 1
+
+    // where the unfinished file block or code block begins, or -1
+    private fun openAt(partial: String): Int {
+        val block = openRe.findAll(partial).lastOrNull()
+        if (block != null && !Regex("""\[\[\s*/\s*${block.groupValues[1]}\s*\]\]""", RegexOption.IGNORE_CASE).containsMatchIn(partial.substring(block.range.first))) return block.range.last
+        return if (openFence(partial)) partial.lastIndexOf("```") + 2 else -1
+    }
+
+    /** For a reply cut off inside code: the part to keep, ending on a whole line. Plain text is left as it is. */
     fun keepLines(partial: String): String {
-        val open = openRe.findAll(partial).lastOrNull() ?: return partial
+        val at = openAt(partial)
+        if (at < 0) return partial
         val nl = partial.lastIndexOf('\n')
-        return if (nl > open.range.last) partial.substring(0, nl + 1) else partial.trimEnd() + "\n"
+        return if (nl > at) partial.substring(0, nl + 1) else partial.trimEnd() + "\n"
     }
 
     private val fenceRe = Regex("""^```[\w+#.-]*$""")
@@ -137,18 +148,21 @@ object FileOps {
 
     /** Joins a cut-off reply ([partial], from [keepLines]) with what the AI sent to finish it. */
     fun stitch(partial: String, more: String): String {
-        val open = openRe.findAll(partial).lastOrNull() ?: return partial + more
+        if (openAt(partial) < 0) return partial + more
+        // null: a plain code block in the chat, not a file
+        val open = openRe.findAll(partial).lastOrNull()
         var lines = more.replace("\r\n", "\n").split("\n")
         // it started the same block again from the top: the new one replaces the cut one
         val joined = lines.joinToString("\n")
-        openRe.find(joined)?.let { again ->
+        if (open != null) openRe.find(joined)?.let { again ->
             if (again.groupValues[2].trim().trim(']') == open.groupValues[2].trim().trim(']'))
                 return partial.substring(0, open.range.first) + joined.substring(again.range.first)
         }
         // small talk and a fresh code fence in front of the rest
         lines = lines.dropWhile { it.isBlank() || chatterRe.matches(it.trim()) }
         val first = lines.firstOrNull()?.trim() ?: ""
-        if (fenceRe.matches(first) && (first.length > 3 || lines.drop(1).firstOrNull { it.isNotBlank() }?.trimStart()?.startsWith("[[") == false)) lines = lines.drop(1)
+        // (in a chat code block a bare ``` is the real end of the code, so only one that names a language is dropped)
+        if (fenceRe.matches(first) && (first.length > 3 || open != null && lines.drop(1).firstOrNull { it.isNotBlank() }?.trimStart()?.startsWith("[[") == false)) lines = lines.drop(1)
         // lines it repeated from the end of the first part
         val have = partial.removeSuffix("\n").split("\n")
         for (k in minOf(60, have.size, lines.size) downTo 1) {
