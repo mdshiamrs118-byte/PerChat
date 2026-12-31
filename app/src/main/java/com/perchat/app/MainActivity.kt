@@ -227,7 +227,7 @@ class MainActivity : AppCompatActivity() {
             "memory" ->
                 "MEMORY: when the user shares something worth remembering long-term (name, preferences, projects, important facts) or asks you to remember, add [[REMEMBER: one short fact]] at the end of your reply. To search older memories write one short sentence then [[RECALL: topic]]. Never store passwords or secrets."
             "app" ->
-                "APP CONTROL (only when the user asks): [[THEME: theme name]] (Light, Dark, AMOLED, Sakura, Lavender, Sky, Mint, Matcha, Coffee, Mocha, Ocean, Forest, Midnight Purple, Sunset, Crimson Night, Cyberpunk), [[TEXTSIZE: 80-150]], [[OPEN: app name or https link]], [[TIMER: seconds | label]], [[ALARM: HH:MM in 24h | label]], " +
+                "APP CONTROL (only when the user asks): [[THEME: theme name]] (Light, Dark, AMOLED, Sakura, Lavender, Sky, Mint, Matcha, Coffee, Mocha, Ocean, Forest, Midnight Purple, Sunset, Crimson Night, Cyberpunk, Paper & Ink, Aurora, Citrus, Rosewood, Glacier, or a saved custom theme name). To invent and save a custom theme when the user asks for one, use [[NEWTHEME: Name | #RRGGBB background | #RRGGBB surface | #RRGGBB bubble | #RRGGBB text | #RRGGBB accent]] then [[THEME: Name]]. Make all colors valid six-digit hex and readable. [[TEXTSIZE: 80-150]], [[OPEN: app name or https link]], [[TIMER: seconds | label]], [[ALARM: HH:MM in 24h | label]], " +
                 "[[SETTING: brightness | 0-100]], [[SETTING: autobrightness | on/off]], [[SETTING: timeout | seconds]], [[SETTING: rotation | on/off]], [[SETTING: volume | 0-100]], [[SETTING: flashlight | on/off]]."
             "phone" ->
                 "PHONE CONTROL (only when the user asks, needs the accessibility service): write one short sentence then [[SCREEN: now]] to read what is on screen, or [[PHONE: action | argument]] with action open (argument = app name; always use this to start an app), home, back, recents, notifications, quicksettings, lock, screenshot, click (argument = visible text), type (argument = text), swipe (argument = up, down, left or right = the way your finger moves, so swipe up scrolls a page further down), scroll (up or down), tap (argument = x%,y% such as 50%,80%), longpress (x%,y% or visible text; holds the finger down for about a second so menus and selection appear). Each screen line starts with #N and ends with [hold] if it reacts to a long press. For tap, click, longpress and type give that number instead of text, e.g. [[PHONE: tap | #12]], [[PHONE: longpress | #12]], [[PHONE: type | #5 | hello]]. Numbers only belong to the latest screen reading, so after every action use the new list it returns. @x%,y% is where an item is on screen. If the screen text is nearly empty a screenshot is attached: then use tap | x%,y%. After each step you get the new screen; continue until the task is done, then tell the user briefly what you did."
@@ -442,7 +442,13 @@ class MainActivity : AppCompatActivity() {
         findViewById<View>(R.id.voiceSettings).setOnClickListener { drawer.closeDrawers(); VoiceUi(this, speaker, prefs).show() }
         findViewById<View>(R.id.panelClose).setOnClickListener { showPanel(false) }
         findViewById<View>(R.id.gallery).setOnClickListener { drawer.closeDrawers(); openGallery() }
-        findViewById<View>(R.id.themeBtn).setOnClickListener { drawer.closeDrawers(); ThemeUi(this, prefs) { applyTheme() }.show() }
+        findViewById<View>(R.id.themeBtn).setOnClickListener {
+            drawer.closeDrawers()
+            ThemeUi(this, prefs, { applyTheme() }) { prompt, result ->
+                var full = ""
+                sideAsk(prompt, { full = it }, { ok -> result(if (ok) full else null) })
+            }.show()
+        }
         findViewById<View>(R.id.backupBtn).setOnClickListener { showBackupMenu() }
         findViewById<View>(R.id.bridgeBtn).setOnClickListener { showBridgeMenu() }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -1317,9 +1323,20 @@ class MainActivity : AppCompatActivity() {
                     q.contains("amoled") || q == "black" -> Pal.presets.first { it.id == "amoled" }
                     q.startsWith("dark") -> Pal.presets.first { it.id == "dark" }
                     q.startsWith("light") || q == "white" -> Pal.presets.first { it.id == "light" }
-                    else -> Pal.presets.firstOrNull { it.name.lowercase() == q || it.id == q } ?: Pal.presets.firstOrNull { it.name.lowercase().contains(q) }
+                    else -> Pal.find(prefs, q)
                 }
                 if (d == null) "No theme called “$arg”" else { Pal.set(d); prefs.edit().putString("theme", d.id).apply(); applyTheme(); "Theme changed to ${d.name}" }
+            }
+            "NEWTHEME" -> {
+                val parts = arg.split("|").map { it.trim() }
+                if (parts.size != 6 || parts.drop(1).any { !Regex("#?[0-9a-fA-F]{6}").matches(it) }) "Couldn't create that theme: use a name and five six-digit hex colors" else {
+                    val cols = parts.drop(1).map { android.graphics.Color.parseColor(if (it.startsWith("#")) it else "#$it") }
+                    val name = parts[0].take(28).ifBlank { "AI theme" }
+                    val id = "ai-" + name.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-') + "-" + System.currentTimeMillis().toString().takeLast(5)
+                    val d = ThemeDef(id, name, cols[0], cols[1], cols[2], cols[3], cols[4])
+                    Pal.saveTheme(prefs, d); Pal.set(d); prefs.edit().putString("theme", d.id).apply(); applyTheme()
+                    "Created and applied the custom theme ${d.name}"
+                }
             }
             "TEXTSIZE" -> {
                 val pct = arg.filter { it.isDigit() }.toIntOrNull()

@@ -24,6 +24,8 @@ import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.widget.doOnTextChanged
+import org.json.JSONArray
+import org.json.JSONObject
 
 class ThemeDef(val id: String, val name: String, val bg: Int, val surface: Int, val bubble: Int, val text: Int, val accent: Int)
 
@@ -54,15 +56,46 @@ object Pal {
             ThemeDef("midnight", "Midnight Purple", c("#130F26"), c("#1C1736"), c("#272048"), c("#E6E0FF"), c("#A78BFA")),
             ThemeDef("sunset", "Sunset", c("#1F1018"), c("#2C1822"), c("#3B2230"), c("#FFE3D6"), c("#FF8A4C")),
             ThemeDef("crimson", "Crimson Night", c("#170B0D"), c("#231114"), c("#331A1E"), c("#FBE4E6"), c("#F43F5E")),
-            ThemeDef("cyberpunk", "Cyberpunk", c("#0B0420"), c("#150A33"), c("#20104A"), c("#BDF4FF"), c("#FF2DD1"))
+            ThemeDef("cyberpunk", "Cyberpunk", c("#0B0420"), c("#150A33"), c("#20104A"), c("#BDF4FF"), c("#FF2DD1")),
+            ThemeDef("paper", "Paper & Ink", c("#F5F1E8"), c("#EAE4D8"), c("#DFD7C8"), c("#27241F"), c("#A24B35")),
+            ThemeDef("aurora", "Aurora", c("#071A1B"), c("#10292A"), c("#19393A"), c("#DDFBF4"), c("#5EEAD4")),
+            ThemeDef("citrus", "Citrus", c("#171A12"), c("#24291A"), c("#303721"), c("#F1F6D8"), c("#C5E85B")),
+            ThemeDef("rosewood", "Rosewood", c("#211418"), c("#302026"), c("#402B33"), c("#F8E6EB"), c("#F08AA5")),
+            ThemeDef("glacier", "Glacier", c("#101B25"), c("#192A37"), c("#223746"), c("#E1F3FF"), c("#7DD3FC"))
         )
+    }
+
+    /** Saved user and AI-created themes, stored as a small JSON array in preferences. */
+    fun customThemes(p: SharedPreferences): List<ThemeDef> = try {
+        val a = JSONArray(p.getString("custom_themes", "[]"))
+        (0 until a.length()).mapNotNull { i ->
+            val o = a.getJSONObject(i)
+            ThemeDef(o.getString("id"), o.getString("name"), o.getInt("bg"), o.getInt("surface"), o.getInt("bubble"), o.getInt("text"), o.getInt("accent"))
+        }
+    } catch (_: Exception) { emptyList() }
+
+    fun saveTheme(p: SharedPreferences, d: ThemeDef) {
+        val all = customThemes(p).filterNot { it.id == d.id }.toMutableList()
+        all.add(d)
+        val a = JSONArray()
+        all.takeLast(24).forEach { t -> a.put(JSONObject().put("id", t.id).put("name", t.name)
+            .put("bg", t.bg).put("surface", t.surface).put("bubble", t.bubble).put("text", t.text).put("accent", t.accent)) }
+        p.edit().putString("custom_themes", a.toString()).apply()
+    }
+
+    fun find(p: SharedPreferences, query: String): ThemeDef? {
+        val q = query.trim().lowercase()
+        return customThemes(p).firstOrNull { it.name.lowercase() == q || it.id == q }
+            ?: customThemes(p).firstOrNull { it.name.lowercase().contains(q) }
+            ?: presets.firstOrNull { it.name.lowercase() == q || it.id == q }
+            ?: presets.firstOrNull { it.name.lowercase().contains(q) }
     }
 
     fun init(density: Float, prefs: SharedPreferences) {
         this.density = density
         scale = prefs.getFloat("text_scale", 1f)
         val tid = prefs.getString("theme", "dark") ?: "dark"
-        set(if (tid == "custom" && prefs.contains("c_bg")) customDef(prefs) else presets.firstOrNull { it.id == tid } ?: presets[1])
+        set(if (tid == "custom" && prefs.contains("c_bg")) customDef(prefs) else find(prefs, tid) ?: presets[1])
     }
 
     fun customDef(p: SharedPreferences) = ThemeDef(
@@ -158,7 +191,8 @@ fun showRows(a: AppCompatActivity, title: String, rows: List<MenuRow>, negative:
 }
 
 /** Theme picker, custom theme editor, colour picker and text size. */
-class ThemeUi(private val a: AppCompatActivity, private val prefs: SharedPreferences, private val changed: () -> Unit) {
+class ThemeUi(private val a: AppCompatActivity, private val prefs: SharedPreferences, private val changed: () -> Unit,
+              private val askTheme: ((String, (String?) -> Unit) -> Unit)? = null) {
     private lateinit var dlg: Dialog
     private var scrollY = 0
     private fun dp(v: Int) = Pal.dp(v)
@@ -193,6 +227,14 @@ class ThemeUi(private val a: AppCompatActivity, private val prefs: SharedPrefere
             setTextColor(Pal.onColor(Pal.accent)); typeface = android.graphics.Typeface.DEFAULT_BOLD
             background = Pal.round(Pal.accent, 28); setOnClickListener { customEditor() }
         }, LinearLayout.LayoutParams(-1, dp(52)).apply { setMargins(dp(6), dp(4), dp(6), dp(12)) })
+        askTheme?.let { ask ->
+            body.addView(TextView(a).apply {
+                text = "✦  Ask AI to design a theme"; gravity = Gravity.CENTER; textSize = 15f
+                setTextColor(Pal.accent); typeface = android.graphics.Typeface.DEFAULT_BOLD
+                background = Pal.round(Pal.surface, 24, Pal.accent, 1)
+                setOnClickListener { aiThemeEditor(ask) }
+            }, LinearLayout.LayoutParams(-1, dp(50)).apply { setMargins(dp(6), 0, dp(6), dp(10)) })
+        }
 
         // text size
         body.addView(label("Text size", 15f, Pal.dim, true), LinearLayout.LayoutParams(-2, -2).apply { setMargins(dp(8), dp(8), 0, dp(6)) })
@@ -224,6 +266,7 @@ class ThemeUi(private val a: AppCompatActivity, private val prefs: SharedPrefere
         // presets
         body.addView(label("Presets", 16f, Pal.dim, true), LinearLayout.LayoutParams(-2, -2).apply { setMargins(dp(8), dp(8), 0, dp(6)) })
         val all = Pal.presets.toMutableList()
+        all.addAll(Pal.customThemes(prefs))
         if (prefs.contains("c_bg")) all.add(Pal.customDef(prefs))
         all.chunked(2).forEach { pair ->
             val r = LinearLayout(a).apply { orientation = LinearLayout.HORIZONTAL }
@@ -272,8 +315,10 @@ class ThemeUi(private val a: AppCompatActivity, private val prefs: SharedPrefere
         val v = intArrayOf(Pal.bg, Pal.surface, Pal.bubble, Pal.text, Pal.accent)
         val names = listOf("Background", "Surface (menus, input)", "Bubbles", "Text", "Accent")
         val box = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), 0) }
+        val name = EditText(a).apply { setSingleLine(); setTextColor(Pal.text); setHintTextColor(Pal.dim); hint = "Theme name"; setText("My theme") }
         fun render() {
             box.removeAllViews()
+            box.addView(name, LinearLayout.LayoutParams(-1, dp(48)).apply { bottomMargin = dp(8) })
             val prev = FrameLayout(a).apply { background = Pal.round(v[0], 16, Pal.mix(v[3], v[0], 0.2f), 1); setPadding(dp(14), dp(14), dp(14), dp(14)) }
             val inner = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
             inner.addView(TextView(a).apply {
@@ -298,11 +343,45 @@ class ThemeUi(private val a: AppCompatActivity, private val prefs: SharedPrefere
         render()
         Pal.dialog(a).setTitle("Custom theme").setView(ScrollView(a).apply { addView(box) })
             .setPositiveButton("Save") { _, _ ->
-                val d = ThemeDef("custom", "Custom", v[0], v[1], v[2], v[3], v[4])
-                Pal.saveCustom(prefs, d); Pal.set(d)
-                prefs.edit().putString("theme", "custom").apply()
+                val themeName = name.text.toString().trim().ifBlank { "My theme" }
+                val d = ThemeDef("custom-" + themeName.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-') + "-" + System.currentTimeMillis().toString().takeLast(5), themeName, v[0], v[1], v[2], v[3], v[4])
+                Pal.saveTheme(prefs, d); Pal.set(d)
+                prefs.edit().putString("theme", d.id).apply()
                 changed(); build()
             }.setNegativeButton("Cancel", null).show()
+    }
+
+    private fun aiThemeEditor(ask: (String, (String?) -> Unit) -> Unit) {
+        val prompt = EditText(a).apply {
+            setTextColor(Pal.text); setHintTextColor(Pal.dim); hint = "Describe the mood, colors, or inspiration"; minLines = 3
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
+        }
+        Pal.dialog(a).setTitle("Design with AI").setMessage("Describe the look you want. The AI will return a palette you can preview and save.")
+            .setView(prompt).setNegativeButton("Cancel", null).setPositiveButton("Create", null).show().also { dialog ->
+                dialog.getButton(android.app.Dialog.BUTTON_POSITIVE).setOnClickListener {
+                    val idea = prompt.text.toString().trim()
+                    if (idea.isBlank()) { prompt.error = "Describe your theme"; return@setOnClickListener }
+                    dialog.dismiss()
+                    val wait = Pal.dialog(a).setTitle("Creating theme").setMessage("Asking your selected AI for a coordinated, readable palette…").setNegativeButton("Close", null).show()
+                    ask("Create a polished chat app color theme based on this description: ${idea.take(240)}. Return ONLY one JSON object with keys name,bg,surface,bubble,text,accent. Use a short name and six-digit hex colors like #112233. Ensure text is readable on bg and surface.") { answer ->
+                        wait.dismiss()
+                        val d = try {
+                            val raw = answer?.substringAfter('{')?.let { "{" + it.substringBeforeLast('}') + "}" } ?: error("No AI reply")
+                            val o = JSONObject(raw)
+                            fun color(k: String) = Color.parseColor(o.getString(k))
+                            val n = o.optString("name", "AI theme").trim().take(28).ifBlank { "AI theme" }
+                            ThemeDef("ai-" + System.currentTimeMillis().toString(), n, color("bg"), color("surface"), color("bubble"), color("text"), color("accent"))
+                        } catch (_: Exception) { null }
+                        if (d == null) { Pal.dialog(a).setTitle("Could not read the palette").setMessage("Try again with a simpler description.").setPositiveButton("OK", null).show(); return@ask }
+                        val preview = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(14), dp(16), dp(14)); background = Pal.round(d.bg, 20) }
+                        preview.addView(label(d.name, 20f, d.text, true))
+                        preview.addView(label("A calm, readable conversation space", 14f, d.text).apply { setPadding(0, dp(8), 0, dp(12)) })
+                        preview.addView(label("Message preview  ·  Send", 14f, Pal.onColor(d.accent), true).apply { background = Pal.round(d.accent, 18); setPadding(dp(14), dp(10), dp(14), dp(10)) })
+                        Pal.dialog(a).setTitle("Preview theme").setView(preview).setNegativeButton("Try another", null)
+                            .setPositiveButton("Save & apply") { _, _ -> Pal.saveTheme(prefs, d); Pal.set(d); prefs.edit().putString("theme", d.id).apply(); changed(); build() }.show()
+                    }
+                }
+            }
     }
 
     private fun pickColor(initial: Int, onPick: (Int) -> Unit) {
