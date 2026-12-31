@@ -195,7 +195,11 @@ object ThemeSpec {
             "Lava,140705,2B0C05,22100C,361811,52200F,FFE8DC,FF6B35,FFC53D,16,sans,glow,card",
             "Slate,0F172A,111827,1E293B,334155,1E3A5F,E2E8F0,38BDF8,818CF8,12,sans,none,card",
             "Graphite,1B1B1D,1B1B1D,262628,343437,343437,EDEDED,D4D4D8,A1A1AA,10,sans,none,plain",
+            "Citrus,171A12,171A12,24291A,303721,303721,F1F6D8,C5E85B,A3E635,20,sans,none,plain",
+            "Rosewood,211418,211418,302026,402B33,402B33,F8E6EB,F08AA5,F0ABFC,20,serif,glow,plain",
+            "Glacier,101B25,101B25,192A37,223746,223746,E1F3FF,7DD3FC,A5B4FC,20,sans,glow,plain",
             // light
+            "Paper & Ink,F5F1E8,F5F1E8,EAE4D8,DFD7C8,DFD7C8,27241F,A24B35,8A6D3B,12,serif,none,plain",
             "Light,FFFFFF,FFFFFF,F4F4F5,EBEBED,EBEBED,1B1B1F,E60023,FF6B35,20,sans,none,plain",
             "Paper,F7F1E3,F1E8D2,FFF9EC,EADFC4,EADFC4,33291A,9A5B1F,B8860B,8,serif,lines,plain",
             "Snow,F8FAFC,EEF2F7,FFFFFF,E2E8F0,DBEAFE,0F172A,2563EB,7C3AED,18,sans,none,card",

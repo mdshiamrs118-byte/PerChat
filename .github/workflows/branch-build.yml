@@ -19,6 +19,8 @@ jobs:
           find app/src/main/jniLibs -name README.md -delete
       - run: gradle testDebugUnitTest --no-daemon
       - run: gradle assembleRelease --no-daemon
+        env:
+          VERSION_CODE: "37"   # above the last published build, below the next one on main
       - uses: actions/upload-artifact@v4
         with:
           name: PerChat-theme-remodel
